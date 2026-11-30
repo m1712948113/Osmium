@@ -10,7 +10,8 @@ Pod::Spec.new do |s|
   s.platform         = :ios, '16.0'
   s.dependency 'Flutter'
   s.source_files     = 'Classes/**/*.{h,mm}'
-  s.public_header_files = 'Classes/**/*.h'
+  s.public_header_files = 'Classes/OsmiumEnginePlugin.h'
+  s.private_header_files = 'Classes/MobilePlatform.h', 'Classes/OsmiumFrameSink.h'
   # Produced by the "engine" GitHub Actions job (native/ios/CMakeLists.txt).
   s.vendored_libraries = 'libosmium_mobile_engine.a'
   s.frameworks       = 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'AudioToolbox', 'AVFoundation'

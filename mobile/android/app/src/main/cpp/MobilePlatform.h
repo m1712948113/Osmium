@@ -6,7 +6,8 @@
 // (OsmiumMobileApi.cpp, MobileTransport.cpp, MobileCrypto.cpp,
 // VideoReassembler.cpp) stay platform-neutral.
 
-#include <cstdint>
+#include <stdint.h>
+#include <stddef.h>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -34,6 +35,7 @@
 #define OSMIUM_LOGE(tag, ...) os_log_fault(OS_LOG_DEFAULT, "[" tag "] " __VA_ARGS__)
 #endif
 
+#ifdef __cplusplus
 namespace osmium::mobile
 {
 #if defined(__ANDROID__)
@@ -71,3 +73,4 @@ namespace osmium::mobile
 #endif
     }
 }
+#endif // __cplusplus
