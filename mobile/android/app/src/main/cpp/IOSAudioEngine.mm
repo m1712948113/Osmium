@@ -327,7 +327,7 @@ namespace osmium::mobile
         }
         IOSAudioEngine* self = this;
         [input installTapOnBus:0 bufferSize:tapFrames format:inFormat
-                         block:^(AVAudioPCMBuffer* _Nonnull buffer, AVAudioFramePosition /*when*/) {
+                         block:^(AVAudioPCMBuffer* _Nonnull buffer, AVAudioTime* _Nonnull /*when*/) {
             if (!self->m_MicEnabled.load(std::memory_order_acquire) || !self->m_MicCb) return;
             AVAudioPCMBuffer* pcm = buffer;
             if (converter)
