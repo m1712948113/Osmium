@@ -14,7 +14,7 @@ Pod::Spec.new do |s|
   s.private_header_files = 'Classes/MobilePlatform.h', 'Classes/OsmiumFrameSink.h'
   # Produced by the "engine" GitHub Actions job (native/ios/CMakeLists.txt).
   s.vendored_libraries = 'libosmium_mobile_engine.a'
-  s.frameworks       = 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'AudioToolbox', 'AVFoundation'
+  s.frameworks       = 'VideoToolbox', 'CoreMedia', 'CoreVideo', 'AudioToolbox', 'AVFoundation', 'GameController'
   s.libraries        = 'c++'
   s.pod_target_xcconfig = {
     'HEADER_SEARCH_PATHS' => '"$(PODS_TARGET_SRCROOT)/../../android/app/src/main/cpp"',
