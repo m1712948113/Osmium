@@ -165,7 +165,7 @@ namespace osmium::mobile
                 kCFAllocatorDefault, static_cast<size_t>(sets.size()), sets.data(), sizes.data(), 4, nullptr, &desc);
             if (st != noErr || !desc) return false;
             if (m_Format) CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
-            m_Format = desc;
+            m_Format = (void*)desc;
         }
         else
         {
@@ -184,7 +184,7 @@ namespace osmium::mobile
                 kCFAllocatorDefault, static_cast<size_t>(sets.size()), sets.data(), sizes.data(), 4, &desc);
             if (st != noErr || !desc) return false;
             if (m_Format) CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
-            m_Format = desc;
+            m_Format = (void*)desc;
         }
         return true;
     }

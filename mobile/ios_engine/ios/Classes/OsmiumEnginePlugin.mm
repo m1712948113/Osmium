@@ -192,7 +192,8 @@
     }
     if ([@"compressAvatar" isEqualToString:call.method])
     {
-        FlutterStandardTypedData* data = call.arguments[@"bytes"];
+        NSDictionary* args = (NSDictionary*)call.arguments;
+        FlutterStandardTypedData* data = args[@"bytes"];
         if (!data || data.data.length == 0) { result(nil); return; }
         UIImage* image = [UIImage imageWithData:data.data];
         if (!image) { result(nil); return; }
