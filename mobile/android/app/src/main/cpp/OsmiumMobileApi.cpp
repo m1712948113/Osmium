@@ -71,6 +71,13 @@ namespace
         std::atomic<bool> firstFrameRendered{false};
         std::atomic<bool> sessionActive{true};
 
+        // Bring-up diagnostics: counters reported when the first frame never arrives.
+        std::atomic<uint32_t> diagChunks{0};
+        std::atomic<uint32_t> diagFrames{0};
+        std::atomic<uint32_t> diagKeyFrames{0};
+        std::atomic<uint32_t> diagRendered{0};
+        uint64_t sessionStartMs = 0;
+
         std::mutex frameQueueMutex;
         std::condition_variable frameQueueCv;
         std::deque<AssembledVideoFrame> frameQueue;
