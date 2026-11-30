@@ -6,6 +6,7 @@
 #include "MobileTransport.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace osmium::mobile
@@ -211,7 +212,8 @@ namespace osmium::mobile
             }
             else if (!hasSlot && m_ConsecutivePlc <= 6)
             {
-                if (Conceal(pcm) && !pcm.empty()) PushPcm(pcm.data(), static_cast<uint32_t>(pcm.size() / (m_DecoderChannels == 1 ? 1 : 2)), m_DecoderChannels);
+                Conceal(pcm);
+                if (!pcm.empty()) PushPcm(pcm.data(), static_cast<uint32_t>(pcm.size() / (m_DecoderChannels == 1 ? 1 : 2)), m_DecoderChannels);
             }
         }
     }
@@ -219,6 +221,7 @@ namespace osmium::mobile
     bool IOSAudioEngine::StartPlayback()
     {
         if (m_EngineHandle) return true;
+        if (m_Ring.empty()) m_Ring.assign(static_cast<size_t>(kRingFrames) * 2u, 0.0f);
 
         NSError* error = nil;
         AVAudioSession* session = [AVAudioSession sharedInstance];
@@ -339,7 +342,7 @@ namespace osmium::mobile
                     *status = AVAudioConverterInputStatus_HaveData;
                     return buffer;
                 };
-                if ([converter convertToBuffer:converted error:&convErr inputBlock:inputBlock])
+                if ([converter convertToBuffer:converted error:&convErr withInputFromBlock:inputBlock])
                 {
                     pcm = converted;
                 }

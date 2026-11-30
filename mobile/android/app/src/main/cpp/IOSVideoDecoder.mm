@@ -8,6 +8,7 @@
 #include "OsmiumFrameSink.h"
 
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace osmium::mobile
@@ -69,8 +70,8 @@ namespace osmium::mobile
             return nal.data[0] & 0x1F;
         }
 
-        void OutputCallback(void* decompressionOutputRefCon,
-                            void* /*sourceFrameRefCon*/,
+        void OutputCallback(void* /*decompressionOutputRefCon*/,
+                            void* sourceFrameRefCon,
                             OSStatus status,
                             VTDecodeInfoFlags /*infoFlags*/,
                             CVImageBufferRef imageBuffer,
@@ -78,7 +79,7 @@ namespace osmium::mobile
                             CMTime /*presentationDuration*/)
         {
             if (status != noErr || !imageBuffer) return;
-            auto* self = static_cast<std::pair<void*, uint64_t*>*>(decompressionOutputRefCon);
+            auto* self = static_cast<std::pair<void*, uint64_t*>*>(sourceFrameRefCon);
             if (!self) return;
             void* target = self->first;
             uint64_t* rendered = self->second;

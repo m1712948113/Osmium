@@ -50,9 +50,11 @@ jobs:
         run: |
           set -euo pipefail
           LIB=$(find build-ios -name 'libosmium_mobile_engine.a' | head -n 1)
-          test -n "$LIB"
+          OPUS=$(find build-ios -name 'libopus.a' | head -n 1)
+          MBED=$(find build-ios -name 'libmbedcrypto.a' | head -n 1)
+          test -n "$LIB" && test -n "$OPUS" && test -n "$MBED"
           mkdir -p mobile/ios_engine/ios
-          cp "$LIB" mobile/ios_engine/ios/libosmium_mobile_engine.a
+          libtool -static -o mobile/ios_engine/ios/libosmium_mobile_engine.a "$LIB" "$OPUS" "$MBED"
           lipo -info mobile/ios_engine/ios/libosmium_mobile_engine.a
           nm -gU mobile/ios_engine/ios/libosmium_mobile_engine.a | grep -c OsmiumMobile_ || true
 

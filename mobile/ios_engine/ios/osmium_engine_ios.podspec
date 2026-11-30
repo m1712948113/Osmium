@@ -8,6 +8,7 @@ Pod::Spec.new do |s|
   s.author           = { 'Osmium' => 'noreply@example.com' }
   s.source           = { :path => '.' }
   s.platform         = :ios, '16.0'
+  s.dependency 'Flutter'
   s.source_files     = 'Classes/**/*.{h,mm}'
   s.public_header_files = 'Classes/**/*.h'
   # Produced by the "engine" GitHub Actions job (native/ios/CMakeLists.txt).

@@ -15,6 +15,9 @@ project(osmium_mobile_engine LANGUAGES C CXX OBJCXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJCXX_EXTENSIONS OFF)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   message(FATAL_ERROR "native/ios targets iOS only: pass -DCMAKE_SYSTEM_NAME=iOS")
@@ -56,7 +59,7 @@ set(OSMIUM_IOS_OBJCXX_SOURCES
     "${MOBILE_CPP}/IOSVideoDecoder.mm"
     "${MOBILE_CPP}/IOSAudioEngine.mm")
 set_source_files_properties(${OSMIUM_IOS_OBJCXX_SOURCES} PROPERTIES
-    COMPILE_FLAGS "-fobjc-arc"
+    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>"
     LANGUAGE OBJCXX)
 
 target_include_directories(osmium_mobile_engine PRIVATE
