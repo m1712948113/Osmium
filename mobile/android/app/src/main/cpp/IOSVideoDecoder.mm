@@ -7,6 +7,7 @@
 #include "MobileTransport.h"
 #include "OsmiumFrameSink.h"
 
+#include <atomic>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -24,38 +25,62 @@ namespace osmium::mobile
             size_t size = 0;
         };
 
-        // Splits an Annex-B buffer (00 00 01 / 00 00 00 01 start codes) into NAL units.
-        std::vector<NalUnit> SplitAnnexB(const uint8_t* data, size_t size)
+        // Accepts both wire formats: Annex-B (00 00 01 start codes) and AVCC
+        // (4-byte big-endian length prefixes). Returns false when neither fits.
+        bool ParseNals(const uint8_t* data, size_t size, std::vector<NalUnit>& out, bool& outAvcc)
         {
-            std::vector<NalUnit> out;
-            size_t i = 0;
-            size_t nalStart = SIZE_MAX;
-            while (i + 2 < size)
+            out.clear();
+            outAvcc = false;
+            if (!data || size < 4) return false;
+
+            const bool annexb =
+                (size >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) ||
+                (size >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1);
+            if (annexb)
             {
-                if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
+                size_t i = 0;
+                size_t nalStart = SIZE_MAX;
+                while (i + 2 < size)
                 {
-                    const size_t scLen = (i > 0 && data[i - 1] == 0) ? 3 : 3;
-                    if (nalStart != SIZE_MAX)
+                    if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
                     {
-                        size_t end = (i > 0 && data[i - 1] == 0) ? i - 1 : i;
-                        if (end > nalStart) out.push_back({data + nalStart, end - nalStart});
+                        if (nalStart != SIZE_MAX)
+                        {
+                            size_t end = (i > 0 && data[i - 1] == 0 && i - 1 > nalStart) ? i - 1 : i;
+                            if (end > nalStart) out.push_back({data + nalStart, end - nalStart});
+                        }
+                        i += 3;
+                        nalStart = i;
                     }
-                    (void)scLen;
-                    i += 3;
-                    nalStart = i;
+                    else
+                    {
+                        ++i;
+                    }
                 }
-                else
+                if (nalStart != SIZE_MAX && nalStart < size)
                 {
-                    ++i;
+                    size_t end = size;
+                    while (end > nalStart && data[end - 1] == 0) --end;
+                    if (end > nalStart) out.push_back({data + nalStart, end - nalStart});
                 }
+                return !out.empty();
             }
-            if (nalStart != SIZE_MAX && nalStart < size)
+
+            // AVCC
+            size_t offset = 0;
+            while (offset + 4 <= size)
             {
-                size_t end = size;
-                while (end > nalStart && data[end - 1] == 0) --end;
-                if (end > nalStart) out.push_back({data + nalStart, end - nalStart});
+                const uint32_t len = (static_cast<uint32_t>(data[offset]) << 24) |
+                                     (static_cast<uint32_t>(data[offset + 1]) << 16) |
+                                     (static_cast<uint32_t>(data[offset + 2]) << 8) |
+                                     static_cast<uint32_t>(data[offset + 3]);
+                if (len == 0 || offset + 4 + len > size) { out.clear(); return false; }
+                out.push_back({data + offset + 4, len});
+                offset += 4 + len;
             }
-            return out;
+            if (offset != size) { out.clear(); return false; }
+            outAvcc = true;
+            return !out.empty();
         }
 
         int HevcNalType(const NalUnit& nal)
@@ -79,20 +104,18 @@ namespace osmium::mobile
                             CMTime /*presentationDuration*/)
         {
             if (status != noErr || !imageBuffer) return;
-            auto* self = static_cast<std::pair<void*, uint64_t*>*>(sourceFrameRefCon);
-            if (!self) return;
-            void* target = self->first;
-            uint64_t* rendered = self->second;
-            if (rendered) ++(*rendered);
-            id<OsmiumFrameSink> sink = (__bridge id<OsmiumFrameSink>)target;
+            auto* pair = static_cast<std::pair<void*, uint64_t*>*>(sourceFrameRefCon);
+            if (!pair) return;
+            if (pair->second) ++(*pair->second);
+            id<OsmiumFrameSink> sink = (__bridge id<OsmiumFrameSink>)pair->first;
             if (sink && [sink respondsToSelector:@selector(pushPixelBuffer:captureTimeUs:)])
             {
                 uint64_t captureUs = 0;
-                const int64_t value = presentationTimeStamp.value;
-                const int32_t scale = presentationTimeStamp.timescale;
-                if (scale > 0 && value > 0)
+                if (presentationTimeStamp.timescale > 0 && presentationTimeStamp.value > 0)
                 {
-                    captureUs = static_cast<uint64_t>((static_cast<double>(value) * 1000000.0) / static_cast<double>(scale));
+                    captureUs = static_cast<uint64_t>(
+                        (static_cast<double>(presentationTimeStamp.value) * 1000000.0) /
+                        static_cast<double>(presentationTimeStamp.timescale));
                 }
                 [sink pushPixelBuffer:imageBuffer captureTimeUs:captureUs];
             }
@@ -102,6 +125,21 @@ namespace osmium::mobile
     IOSVideoDecoder::~IOSVideoDecoder()
     {
         Release();
+    }
+
+    IOSVideoDiag IOSVideoDecoder::GetDiag() const
+    {
+        IOSVideoDiag d;
+        d.decodeCalls = static_cast<uint32_t>(m_DiagDecodeCalls.load(std::memory_order_relaxed));
+        d.keyFrames = static_cast<uint32_t>(m_DiagKeyFrames.load(std::memory_order_relaxed));
+        d.lastNalCount = static_cast<uint32_t>(m_DiagNals.load(std::memory_order_relaxed));
+        d.lastParamSets = static_cast<uint32_t>(m_DiagPs.load(std::memory_order_relaxed));
+        d.formatOk = static_cast<uint32_t>(m_DiagFormatOk.load(std::memory_order_relaxed));
+        d.sessionOk = static_cast<uint32_t>(m_DiagSessionOk.load(std::memory_order_relaxed));
+        d.lastFormatStatus = m_DiagFormatStatus.load(std::memory_order_relaxed);
+        d.lastVtStatus = m_DiagVtStatus.load(std::memory_order_relaxed);
+        d.wireFormat = m_DiagWireFormat.load(std::memory_order_relaxed);
+        return d;
     }
 
     void IOSVideoDecoder::SetSurface(void* renderTarget)
@@ -141,51 +179,104 @@ namespace osmium::mobile
 
     bool IOSVideoDecoder::EnsureFormatLocked(const AssembledVideoFrame& frame)
     {
-        const auto nals = SplitAnnexB(frame.payload.data(), frame.payload.size());
-        std::vector<const uint8_t*> sets;
-        std::vector<size_t> sizes;
-        m_ConfigNal.clear();
-
-        if (frame.codecId == kCodecHEVC)
+        std::vector<NalUnit> nals;
+        bool avcc = false;
+        m_DiagDecodeCalls.fetch_add(1, std::memory_order_relaxed);
+        if (!ParseNals(frame.payload.data(), frame.payload.size(), nals, avcc))
         {
-            for (const auto& nal : nals)
+            m_DiagWireFormat.store(0, std::memory_order_relaxed);
+            m_DiagNals.store(0, std::memory_order_relaxed);
+            return false;
+        }
+        m_DiagWireFormat.store(avcc ? 2 : 1, std::memory_order_relaxed);
+        m_DiagNals.store(static_cast<int32_t>(nals.size()), std::memory_order_relaxed);
+
+        uint8_t codec = frame.codecId;
+        if (codec != kCodecH264 && codec != kCodecHEVC)
+        {
+            // Sniff the codec from the NAL types when the header did not carry it.
+            int h264Ps = 0, hevcPs = 0;
+            for (const auto& n : nals)
             {
-                const int type = HevcNalType(nal);
-                if (type == 32 || type == 33 || type == 34)
+                const int t = H264NalType(n);
+                if (t == 7 || t == 8) ++h264Ps;
+                const int hv = HevcNalType(n);
+                if (hv == 32 || hv == 33 || hv == 34) ++hevcPs;
+            }
+            codec = (hevcPs > h264Ps) ? kCodecHEVC : kCodecH264;
+        }
+
+        std::vector<std::vector<uint8_t>> ps; // ordered parameter sets
+        if (codec == kCodecHEVC)
+        {
+            for (int want : {32, 33, 34})
+            {
+                for (const auto& n : nals)
                 {
-                    // Keep VPS/SPS/PPS in the order VideoToolbox expects: VPS(32), SPS(33), PPS(34).
-                    if (type == 32) { sets.insert(sets.begin(), nal.data); sizes.insert(sizes.begin(), nal.size); }
-                    else if (type == 33) { sets.insert(sets.begin() + (sets.empty() ? 0 : 1), nal.data); sizes.insert(sizes.begin() + (sizes.empty() ? 0 : 1), nal.size); }
-                    else { sets.push_back(nal.data); sizes.push_back(nal.size); }
+                    if (HevcNalType(n) == want) { ps.emplace_back(n.data, n.data + n.size); break; }
                 }
             }
-            if (sets.size() < 2) return false;
-            CMFormatDescriptionRef desc = nullptr;
-            const OSStatus st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
-                kCFAllocatorDefault, static_cast<size_t>(sets.size()), sets.data(), sizes.data(), 4, nullptr, &desc);
-            if (st != noErr || !desc) return false;
-            if (m_Format) CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
-            m_Format = (void*)desc;
         }
         else
         {
-            for (const auto& nal : nals)
+            for (int want : {7, 8})
             {
-                const int type = H264NalType(nal);
-                if (type == 7 || type == 8)
+                for (const auto& n : nals)
                 {
-                    if (type == 7) { sets.insert(sets.begin(), nal.data); sizes.insert(sizes.begin(), nal.size); }
-                    else { sets.push_back(nal.data); sizes.push_back(nal.size); }
+                    if (H264NalType(n) == want) { ps.emplace_back(n.data, n.data + n.size); break; }
                 }
             }
-            if (sets.size() < 2) return false;
-            CMFormatDescriptionRef desc = nullptr;
-            const OSStatus st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
-                kCFAllocatorDefault, static_cast<size_t>(sets.size()), sets.data(), sizes.data(), 4, &desc);
-            if (st != noErr || !desc) return false;
-            if (m_Format) CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
-            m_Format = (void*)desc;
         }
+
+        m_DiagPs.store(static_cast<int32_t>(ps.size()), std::memory_order_relaxed);
+
+        // Parameter sets travel with keyframes, but a late-joining client can
+        // miss them: fall back to the last ones we saw.
+        if (ps.size() < (codec == kCodecHEVC ? 3u : 2u))
+        {
+            if (m_CachedPsCodec == codec && !m_CachedPs.empty())
+            {
+                ps = m_CachedPs;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        else
+        {
+            m_CachedPs = ps;
+            m_CachedPsCodec = codec;
+        }
+
+        std::vector<const uint8_t*> ptrs;
+        std::vector<size_t> sizes;
+        for (const auto& p : ps) { ptrs.push_back(p.data()); sizes.push_back(p.size()); }
+
+        CMFormatDescriptionRef desc = nullptr;
+        OSStatus st = noErr;
+        if (codec == kCodecHEVC)
+        {
+            st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                kCFAllocatorDefault, ptrs.size(), ptrs.data(), sizes.data(), 4, nullptr, &desc);
+        }
+        else
+        {
+            st = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                kCFAllocatorDefault, ptrs.size(), ptrs.data(), sizes.data(), 4, &desc);
+        }
+        m_DiagFormatStatus.store(static_cast<int32_t>(st), std::memory_order_relaxed);
+        if (st != noErr || !desc)
+        {
+            OSMIUM_LOGW("OsmiumVideoDec", "format build failed: codec=%u ps=%u nals=%u st=%d",
+                        static_cast<unsigned>(codec), static_cast<unsigned>(ps.size()),
+                        static_cast<unsigned>(nals.size()), static_cast<int>(st));
+            return false;
+        }
+        if (m_Format) CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
+        m_Format = (void*)desc;
+        m_FormatCodec = codec;
+        m_DiagFormatOk.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 
@@ -203,28 +294,26 @@ namespace osmium::mobile
         CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                                                  &kCFTypeDictionaryKeyCallBacks,
                                                                  &kCFTypeDictionaryValueCallBacks);
-        // BGRA is the format Flutter's texture pipeline can sample without a
-        // colour conversion on every frame; NV12/10-bit HDR is a later optimisation.
         const int32_t pixelFormat = kCVPixelFormatType_32BGRA;
         CFNumberRef formatNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
         CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, formatNum);
         CFRelease(formatNum);
-        CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0,
-                                                                                             &kCFTypeDictionaryKeyCallBacks,
-                                                                                             &kCFTypeDictionaryValueCallBacks));
+        CFMutableDictionaryRef ioSurface = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                     &kCFTypeDictionaryKeyCallBacks,
+                                                                     &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, ioSurface);
+        CFRelease(ioSurface);
 
         VTDecompressionOutputCallbackRecord cb{};
         cb.decompressionOutputCallback = OutputCallback;
-        cb.decompressionOutputRefCon = nullptr; // per-frame refcon carries the sink
+        cb.decompressionOutputRefCon = nullptr;
 
         VTDecompressionSessionRef session = nullptr;
         const OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault,
                                                          static_cast<CMVideoFormatDescriptionRef>(m_Format),
-                                                         nullptr,
-                                                         attrs,
-                                                         &cb,
-                                                         &session);
+                                                         nullptr, attrs, &cb, &session);
         CFRelease(attrs);
+        m_DiagVtStatus.store(static_cast<int32_t>(st), std::memory_order_relaxed);
         if (st != noErr || !session)
         {
             OSMIUM_LOGE("OsmiumVideoDec", "VTDecompressionSessionCreate failed: %d", static_cast<int>(st));
@@ -232,12 +321,13 @@ namespace osmium::mobile
             return false;
         }
         VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
-        OSMIUM_LOGI("OsmiumVideoDec", "VT session ready: codec=%u %ux%u", static_cast<unsigned>(codecId),
-                    static_cast<unsigned>(width), static_cast<unsigned>(height));
         m_Session = session;
         m_LastFormatCodec = codecId;
         m_LastFormatWidth = width;
         m_LastFormatHeight = height;
+        m_DiagSessionOk.fetch_add(1, std::memory_order_relaxed);
+        OSMIUM_LOGI("OsmiumVideoDec", "VT session ready: codec=%u %ux%u", static_cast<unsigned>(codecId),
+                    static_cast<unsigned>(width), static_cast<unsigned>(height));
         return true;
     }
 
@@ -251,32 +341,16 @@ namespace osmium::mobile
         std::lock_guard<std::mutex> lock(m_Mutex);
         if (!m_Target)
         {
-            static std::atomic<int> s_noTarget{0};
-            if (s_noTarget.fetch_add(1) < 8)
-            {
-                OSMIUM_LOGW("OsmiumVideoDec", "no render target: decoded call without surface");
-            }
             m_HasSurface.store(false, std::memory_order_release);
             return 0;
         }
-
-        const uint8_t codec = frame.codecId ? frame.codecId : static_cast<uint8_t>(kCodecH264);
-        m_CodecId.store(codec, std::memory_order_relaxed);
-        if (frame.width) m_Width.store(frame.width, std::memory_order_relaxed);
-        if (frame.height) m_Height.store(frame.height, std::memory_order_relaxed);
+        if (frame.isKeyFrame) m_DiagKeyFrames.fetch_add(1, std::memory_order_relaxed);
 
         const bool needFormat = frame.isKeyFrame &&
-            (m_Format == nullptr || m_LastFormatCodec != codec ||
+            (m_Format == nullptr || m_LastFormatCodec != frame.codecId ||
              m_LastFormatWidth != frame.width || m_LastFormatHeight != frame.height);
         if (needFormat && !EnsureFormatLocked(frame))
         {
-            static std::atomic<int> s_formatFailures{0};
-            if (s_formatFailures.fetch_add(1) < 8)
-            {
-                OSMIUM_LOGW("OsmiumVideoDec", "format build failed: codec=%u width=%u height=%u payload=%u bytes",
-                            static_cast<unsigned>(codec), static_cast<unsigned>(frame.width),
-                            static_cast<unsigned>(frame.height), static_cast<unsigned>(frame.payload.size()));
-            }
             m_WaitForKeyFrame.store(true, std::memory_order_relaxed);
             return 0;
         }
@@ -285,44 +359,37 @@ namespace osmium::mobile
             m_WaitForKeyFrame.store(true, std::memory_order_relaxed);
             return 0;
         }
+        const uint8_t codec = frame.codecId == kCodecHEVC ? kCodecHEVC
+                            : frame.codecId == kCodecH264 ? kCodecH264
+                            : m_FormatCodec;
         if (!EnsureSessionLocked(codec, frame.width, frame.height)) return 0;
         m_WaitForKeyFrame.store(false, std::memory_order_relaxed);
 
-        // Annex-B -> AVCC (4-byte big-endian length before every NAL unit).
-        const auto nals = SplitAnnexB(frame.payload.data(), frame.payload.size());
-        if (nals.empty()) return 0;
+        std::vector<NalUnit> nals;
+        bool avcc = false;
+        if (!ParseNals(frame.payload.data(), frame.payload.size(), nals, avcc) || nals.empty()) return 0;
 
         size_t total = 0;
         for (const auto& nal : nals) total += 4 + nal.size;
-        std::vector<uint8_t> avcc(total);
+        std::vector<uint8_t> avccBuf(total);
         size_t offset = 0;
         for (const auto& nal : nals)
         {
             const uint32_t len = static_cast<uint32_t>(nal.size);
-            avcc[offset + 0] = static_cast<uint8_t>((len >> 24) & 0xFF);
-            avcc[offset + 1] = static_cast<uint8_t>((len >> 16) & 0xFF);
-            avcc[offset + 2] = static_cast<uint8_t>((len >> 8) & 0xFF);
-            avcc[offset + 3] = static_cast<uint8_t>(len & 0xFF);
-            std::memcpy(avcc.data() + offset + 4, nal.data, nal.size);
+            avccBuf[offset + 0] = static_cast<uint8_t>((len >> 24) & 0xFF);
+            avccBuf[offset + 1] = static_cast<uint8_t>((len >> 16) & 0xFF);
+            avccBuf[offset + 2] = static_cast<uint8_t>((len >> 8) & 0xFF);
+            avccBuf[offset + 3] = static_cast<uint8_t>(len & 0xFF);
+            std::memcpy(avccBuf.data() + offset + 4, nal.data, nal.size);
             offset += 4 + nal.size;
         }
 
         CMBlockBufferRef block = nullptr;
-        OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, avcc.size(),
-                                                         kCFAllocatorDefault, nullptr, 0, avcc.size(),
-                                                         0, &block);
-        if (st != noErr)
-        {
-            m_SurfaceStale.store(true, std::memory_order_release);
-            return 0;
-        }
-        st = CMBlockBufferReplaceDataBytes(avcc.data(), block, 0, avcc.size());
-        if (st != noErr)
-        {
-            CFRelease(block);
-            m_SurfaceStale.store(true, std::memory_order_release);
-            return 0;
-        }
+        OSStatus st = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, nullptr, avccBuf.size(),
+                                                         kCFAllocatorDefault, nullptr, 0, avccBuf.size(), 0, &block);
+        if (st != noErr) { m_SurfaceStale.store(true, std::memory_order_release); return 0; }
+        st = CMBlockBufferReplaceDataBytes(avccBuf.data(), block, 0, avccBuf.size());
+        if (st != noErr) { CFRelease(block); m_SurfaceStale.store(true, std::memory_order_release); return 0; }
 
         const CMTime pts = CMTimeMake(static_cast<int64_t>(frame.captureTimeUs), 1000000);
         CMSampleTimingInfo timing{pts, pts, kCMTimeInvalid};
@@ -331,11 +398,8 @@ namespace osmium::mobile
                                        static_cast<CMVideoFormatDescriptionRef>(m_Format),
                                        1, 1, &timing, 0, nullptr, &sample);
         CFRelease(block);
-        if (st != noErr)
-        {
-            m_SurfaceStale.store(true, std::memory_order_release);
-            return 0;
-        }
+        if (st != noErr) { m_SurfaceStale.store(true, std::memory_order_release); return 0; }
+
         if (frame.isKeyFrame)
         {
             CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
@@ -349,11 +413,11 @@ namespace osmium::mobile
         uint64_t rendered = 0;
         std::pair<void*, uint64_t*> refcon{m_Target, &rendered};
         const uint64_t t0 = MobileTransport::NowMicros();
-        VTDecodeFrameFlags flags = kVTDecodeFrame_1xRealTimePlayback;
         VTDecodeInfoFlags infoFlags = 0;
-        st = VTDecompressionSessionDecodeFrame(static_cast<VTDecompressionSessionRef>(m_Session), sample, flags, &refcon, &infoFlags);
+        st = VTDecompressionSessionDecodeFrame(static_cast<VTDecompressionSessionRef>(m_Session), sample,
+                                               kVTDecodeFrame_1xRealTimePlayback, &refcon, &infoFlags);
         CFRelease(sample);
-
+        m_DiagVtStatus.store(static_cast<int32_t>(st), std::memory_order_relaxed);
         const uint64_t t1 = MobileTransport::NowMicros();
         outDecodeTimeUs = static_cast<uint32_t>(t1 > t0 ? (t1 - t0) : 0);
         if (st != noErr)
@@ -374,7 +438,7 @@ namespace osmium::mobile
     {
         outDecodeTimeUs = 0;
         if (outRenderedCaptureUs) *outRenderedCaptureUs = 0;
-        return 0; // synchronous decode path: nothing is ever queued
+        return 0;
     }
 
     void IOSVideoDecoder::RecoverCodec(bool /*hardRebuild*/)

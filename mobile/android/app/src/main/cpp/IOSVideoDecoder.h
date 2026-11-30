@@ -9,6 +9,19 @@
 
 namespace osmium::mobile
 {
+    struct IOSVideoDiag
+    {
+        uint32_t decodeCalls = 0;
+        uint32_t keyFrames = 0;
+        uint32_t lastNalCount = 0;
+        uint32_t lastParamSets = 0;
+        uint32_t formatOk = 0;
+        uint32_t sessionOk = 0;
+        int32_t lastFormatStatus = 0;
+        int32_t lastVtStatus = 0;
+        int32_t wireFormat = 0; // 0=unknown 1=annexb 2=avcc
+    };
+
     // iOS counterpart of AndroidVideoDecoder: decodes H.264/HEVC with
     // VideoToolbox and hands every decoded CVPixelBuffer to the render target
     // registered as the current "surface" (an OsmiumTexture from
@@ -22,7 +35,6 @@ namespace osmium::mobile
         IOSVideoDecoder(const IOSVideoDecoder&) = delete;
         IOSVideoDecoder& operator=(const IOSVideoDecoder&) = delete;
 
-        // renderTarget is a borrowed id<OsmiumFrameSink> (see OsmiumFrameSink.h).
         void SetSurface(void* renderTarget);
         void Release();
 
@@ -38,23 +50,25 @@ namespace osmium::mobile
         uint8_t GetCodecId() const { return m_CodecId.load(std::memory_order_relaxed); }
         bool IsWaitingForKeyFrame() const { return m_WaitForKeyFrame.load(std::memory_order_relaxed); }
         bool HasSurface() const { return m_HasSurface.load(std::memory_order_acquire); }
-        bool HasInFlightFrames() const { return false; } // VideoToolbox output is synchronous here
+        bool HasInFlightFrames() const { return false; }
         bool ConsumeSurfaceStale() { return m_SurfaceStale.exchange(false, std::memory_order_acq_rel); }
         void ResyncAtNextKeyFrame() { m_WaitForKeyFrame.store(true, std::memory_order_relaxed); }
+
+        IOSVideoDiag GetDiag() const;
 
     private:
         void DestroySessionLocked();
         bool EnsureFormatLocked(const AssembledVideoFrame& frame);
         bool EnsureSessionLocked(uint8_t codecId, uint16_t width, uint16_t height);
-        // Converts one length-free Annex-B frame into an AVCC (4-byte length
-        // prefixed) block buffer that VideoToolbox accepts.
-        void* CreateBlockBufferLocked(const AssembledVideoFrame& frame, size_t& outBytes);
 
         std::mutex m_Mutex;
-        void* m_Session = nullptr;     // VTDecompressionSessionRef
-        void* m_Format = nullptr;      // CMVideoFormatDescriptionRef
-        void* m_Target = nullptr;      // borrowed id<OsmiumFrameSink>
-        std::vector<uint8_t> m_ConfigNal; // SPS/PPS/VPS bytes kept for session rebuilds
+        void* m_Session = nullptr;
+        void* m_Format = nullptr;
+        void* m_Target = nullptr;
+
+        std::vector<std::vector<uint8_t>> m_CachedPs;
+        uint8_t m_CachedPsCodec = 0;
+        uint8_t m_FormatCodec = 0;
 
         std::atomic<bool> m_WaitForKeyFrame{true};
         std::atomic<bool> m_HasSurface{false};
@@ -66,6 +80,15 @@ namespace osmium::mobile
         uint32_t m_LastFormatCodec = 0;
         uint32_t m_LastFormatWidth = 0;
         uint32_t m_LastFormatHeight = 0;
-        std::atomic<bool> m_FailedLastFrame{false};
+
+        std::atomic<int32_t> m_DiagDecodeCalls{0};
+        std::atomic<int32_t> m_DiagKeyFrames{0};
+        std::atomic<int32_t> m_DiagNals{0};
+        std::atomic<int32_t> m_DiagPs{0};
+        std::atomic<int32_t> m_DiagFormatOk{0};
+        std::atomic<int32_t> m_DiagSessionOk{0};
+        std::atomic<int32_t> m_DiagFormatStatus{0};
+        std::atomic<int32_t> m_DiagVtStatus{0};
+        std::atomic<int32_t> m_DiagWireFormat{0};
     };
 }

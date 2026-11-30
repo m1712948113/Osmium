@@ -722,6 +722,25 @@ namespace
                     ctx->sessionStartMs != 0 &&
                     (nowMs - ctx->sessionStartMs) >= 8000ULL)
                 {
+#if !defined(__ANDROID__)
+                    const IOSVideoDiag vd = ctx->decoder.GetDiag();
+                    char msg[384];
+                    std::snprintf(msg, sizeof(msg),
+                                  "\u9996\u5e27\u8d85\u65f6 chunks=%u frames=%u key=%u rendered=%u surface=%d waitingKey=%d | nals=%u ps=%u fmt=%d/%d sess=%u vt=%d wire=%d",
+                                  static_cast<unsigned>(ctx->diagChunks.load(std::memory_order_relaxed)),
+                                  static_cast<unsigned>(ctx->diagFrames.load(std::memory_order_relaxed)),
+                                  static_cast<unsigned>(ctx->diagKeyFrames.load(std::memory_order_relaxed)),
+                                  static_cast<unsigned>(ctx->diagRendered.load(std::memory_order_relaxed)),
+                                  ctx->decoder.HasSurface() ? 1 : 0,
+                                  ctx->decoder.IsWaitingForKeyFrame() ? 1 : 0,
+                                  static_cast<unsigned>(vd.lastNalCount),
+                                  static_cast<unsigned>(vd.lastParamSets),
+                                  static_cast<int>(vd.formatOk),
+                                  static_cast<int>(vd.lastFormatStatus),
+                                  static_cast<unsigned>(vd.sessionOk),
+                                  static_cast<int>(vd.lastVtStatus),
+                                  static_cast<int>(vd.wireFormat));
+#else
                     char msg[256];
                     std::snprintf(msg, sizeof(msg),
                                   "\u9996\u5e27\u8d85\u65f6 chunks=%u frames=%u key=%u rendered=%u surface=%d waitingKey=%d",
@@ -731,6 +750,7 @@ namespace
                                   static_cast<unsigned>(ctx->diagRendered.load(std::memory_order_relaxed)),
                                   ctx->decoder.HasSurface() ? 1 : 0,
                                   ctx->decoder.IsWaitingForKeyFrame() ? 1 : 0);
+#endif
                     LOGW("%s", msg);
                     ctx->PushEvent(4, 0, reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
                     ctx->stopFlag.store(true, std::memory_order_release);
