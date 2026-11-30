@@ -497,6 +497,7 @@ class NativeBindings {
   startSession;
   late final void Function(Pointer<Void>) stopSession;
   late final int Function(Pointer<Void>, Pointer<Void>) attachAudioTransport;
+  late final int Function(Pointer<Void>, Pointer<Utf8>, int) getDiagnostics;
   late final void Function(Pointer<Void>, int) updateSurface;
   late final int Function(Pointer<Void>, Pointer<OsmiumMobileStatsStruct>)
   getStats;
