@@ -131,7 +131,7 @@ jobs:
         run: |
           set -euo pipefail
           flutter pub get
-          flutter build ios --config-only --release
+          flutter build ios --config-only --no-codesign --release
           (cd ios && pod install)
 
       - name: Xcode build (no signing)
