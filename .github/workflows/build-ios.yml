@@ -126,18 +126,28 @@ jobs:
           cp android/app/src/main/cpp/OsmiumFrameSink.h ios_engine/ios/Classes/
           ls -1 ios_engine/ios/Classes/
 
-      - name: Pod install + build
+      - name: Pod install
         working-directory: mobile
         run: |
           set -euo pipefail
           flutter pub get
-          flutter build ios --${{ inputs.build_mode || 'release' }} --no-codesign
+          flutter build ios --config-only --release
+          (cd ios && pod install)
+
+      - name: Xcode build (no signing)
+        working-directory: mobile
+        run: |
+          set -o pipefail
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+            -sdk iphoneos -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
 
       - name: Package unsigned IPA
         working-directory: mobile
         run: |
           set -euo pipefail
-          APP=build/ios/iphoneos/Runner.app
+          APP=ios/build/Build/Products/Release-iphoneos/Runner.app
           test -d "$APP"
           rm -rf Payload && mkdir Payload
           cp -R "$APP" Payload/
