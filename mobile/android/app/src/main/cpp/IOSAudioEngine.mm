@@ -348,7 +348,7 @@ namespace osmium::mobile
                                 *status = AVAudioConverterInputStatus_HaveData;
                                 return buffer;
                             };
-                            if ([converter convertToBuffer:converted error:&convErr inputBlock:inputBlock]) pcm = converted;
+                            if ([converter convertToBuffer:converted error:&convErr withInputFromBlock:inputBlock]) pcm = converted;
                         }
                         const AVAudioFrameCount frames = pcm.frameLength;
                         const float* src = pcm.floatChannelData ? pcm.floatChannelData[0] : nullptr;
