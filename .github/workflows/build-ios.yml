@@ -12,7 +12,7 @@ on:
     tags: ['ios-v*']
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   FLUTTER_VERSION: "3.47.9"
@@ -29,6 +29,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Cache CMake build tree
+        uses: actions/cache@v4
+        with:
+          path: build-ios
+          key: ios-engine-${{ hashFiles('native/ios/**', 'mobile/android/app/src/main/cpp/**', 'native/osmium-engine/include/**') }}
+          restore-keys: |
+            ios-engine-
 
       - name: Configure
         run: |
@@ -144,3 +152,34 @@ jobs:
             mobile/Osmium-iOS-unsigned.ipa
             mobile/Osmium-iOS-unsigned.ipa.sha256
           retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # 3) Publish a GitHub Release with the IPA attached (triggered by ios-v* tags).
+  # ---------------------------------------------------------------------------
+  release:
+    name: Release
+    needs: ipa
+    if: startsWith(github.ref, 'refs/tags/ios-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Osmium-iOS-unsigned
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Osmium iOS ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          generate_release_notes: true
+          body: |
+            Unsigned iOS build of Osmium Mobile (arm64, iOS 16.0+).
+
+            Install with Sideloadly / SideStore / Impactor using your own Apple ID
+            (free accounts expire after 7 days).
+
+            Built from `${{ github.sha }}` on ${{ runner.os }}.
+          files: |
+            dist/*.ipa
+            dist/*.sha256
