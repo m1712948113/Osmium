@@ -130,7 +130,7 @@
     texture.textureId = textureId;
     texture.registry = _textures;
     _texture = texture;
-    _surfaceHandle = osmium::mobile::RegisterSurface((__bridge_retained void*)texture);
+    _surfaceHandle = osmium::mobile::RegisterSurface((__bridge void*)texture);
     OSMIUM_LOGI("OsmiumPlugin", "createSurface %dx%d texture=%lld handle=%lld",
                 width, height, (long long)textureId, (long long)_surfaceHandle);
     [self emitSurfaceChanged:_surfaceHandle];

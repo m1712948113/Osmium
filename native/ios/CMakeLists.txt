@@ -48,19 +48,18 @@ set(OSMIUM_IOS_SOURCES
     "${MOBILE_CPP}/MobileTransport.cpp"
     "${MOBILE_CPP}/VideoReassembler.cpp"
     "${MOBILE_CPP}/OsmiumMobileApi.cpp"
-    "${MOBILE_CPP}/OsmiumSurfaceIOS.mm"
+    "${MOBILE_CPP}/OsmiumSurfaceIOS.cpp"
     "${MOBILE_CPP}/IOSVideoDecoder.mm"
     "${MOBILE_CPP}/IOSAudioEngine.mm")
 
 add_library(osmium_mobile_engine STATIC ${OSMIUM_IOS_SOURCES})
 
 set(OSMIUM_IOS_OBJCXX_SOURCES
-    "${MOBILE_CPP}/OsmiumSurfaceIOS.mm"
     "${MOBILE_CPP}/IOSVideoDecoder.mm"
     "${MOBILE_CPP}/IOSAudioEngine.mm")
+# ARC only for the two Objective-C++ units; file extensions decide the language.
 set_source_files_properties(${OSMIUM_IOS_OBJCXX_SOURCES} PROPERTIES
-    COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>"
-    LANGUAGE OBJCXX)
+    COMPILE_FLAGS "-fobjc-arc")
 
 target_include_directories(osmium_mobile_engine PRIVATE
     "${MOBILE_CPP}"
