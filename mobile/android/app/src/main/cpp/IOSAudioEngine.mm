@@ -58,6 +58,7 @@ namespace osmium::mobile
                                        uint8_t /*flags*/, const uint8_t* /*redundantData*/, uint16_t /*redundantBytes*/)
     {
         if (!data || bytes == 0) return;
+        if (m_PlaybackFailed) return; // AVAudioEngine refused the format; keep video alive
         std::lock_guard<std::mutex> lock(m_Mutex);
         EnsureDecodeThreadLocked();
 
@@ -221,73 +222,94 @@ namespace osmium::mobile
     bool IOSAudioEngine::StartPlayback()
     {
         if (m_EngineHandle) return true;
+        if (m_PlaybackFailed) return false;
         if (m_Ring.empty()) m_Ring.assign(static_cast<size_t>(kRingFrames) * 2u, 0.0f);
 
-        NSError* error = nil;
-        AVAudioSession* session = [AVAudioSession sharedInstance];
-        [session setCategory:AVAudioSessionCategoryPlayAndRecord
-                 withOptions:AVAudioSessionCategoryOptionDefaultToSpeaker |
-                             AVAudioSessionCategoryOptionAllowBluetoothA2DP |
-                             AVAudioSessionCategoryOptionMixWithOthers
-                       error:&error];
-        [session setMode:AVAudioSessionModeVideoChat error:&error];
-        [session setPreferredSampleRate:kTargetRate error:&error];
-        [session setPreferredIOBufferDuration:0.005 error:&error];
-        [session setActive:YES error:&error];
-
-        AVAudioEngine* engine = [[AVAudioEngine alloc] init];
-        AVAudioFormat* format = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32
-                                                                sampleRate:kTargetRate
-                                                                  channels:kTargetChannels
-                                                               interleaved:YES];
-        IOSAudioEngine* self = this;
-        AVAudioSourceNode* source = [[AVAudioSourceNode alloc] initWithFormat:format
-            renderBlock:^OSStatus(BOOL* isSilence, const AudioTimeStamp* /*ts*/,
-                                  AVAudioFrameCount frameCount, AudioBufferList* outputData) {
-                float* dst = static_cast<float*>(outputData->mBuffers[0].mData);
-                if (!dst) { *isSilence = YES; return noErr; }
-                const uint32_t want = static_cast<uint32_t>(frameCount);
-                uint32_t read = self->m_Read.load(std::memory_order_acquire);
-                const uint32_t write = self->m_Write.load(std::memory_order_acquire);
-                const uint32_t avail = (write - read) & kRingMask;
-
-                if (!self->m_Playing && avail >= kPrimeFrames) self->m_Playing = true;
-                if (self->m_Playing && avail < 480) self->m_Playing = false; // underrun -> re-prime
-
-                uint32_t produced = 0;
-                if (self->m_Playing && !self->m_Muted.load(std::memory_order_relaxed))
-                {
-                    const uint32_t take = std::min(avail, want);
-                    for (uint32_t i = 0; i < take; ++i)
-                    {
-                        dst[i * 2] = self->m_Ring[((read + i) * 2) % (kRingFrames * 2)];
-                        dst[i * 2 + 1] = self->m_Ring[((read + i) * 2 + 1) % (kRingFrames * 2)];
-                    }
-                    produced = take;
-                }
-                for (uint32_t i = produced; i < want; ++i)
-                {
-                    dst[i * 2] = 0.0f;
-                    dst[i * 2 + 1] = 0.0f;
-                }
-                self->m_Read.store((read + want) & kRingMask, std::memory_order_release);
-                if (produced == 0) *isSilence = YES;
-                return noErr;
-            }];
-
-        [engine attachNode:source];
-        [engine connect:source to:engine.mainMixerNode format:format];
-        [engine prepare];
-        if (![engine startAndReturnError:&error])
+        @try
         {
-            OSMIUM_LOGE("OsmiumAudio", "AVAudioEngine start failed: %s", error.localizedDescription.UTF8String);
+            NSError* error = nil;
+            AVAudioSession* session = [AVAudioSession sharedInstance];
+            [session setCategory:AVAudioSessionCategoryPlayAndRecord
+                     withOptions:AVAudioSessionCategoryOptionDefaultToSpeaker |
+                                 AVAudioSessionCategoryOptionAllowBluetoothA2DP |
+                                 AVAudioSessionCategoryOptionMixWithOthers
+                           error:&error];
+            [session setMode:AVAudioSessionModeVideoChat error:&error];
+            [session setPreferredSampleRate:kTargetRate error:&error];
+            [session setPreferredIOBufferDuration:0.005 error:&error];
+            if (![session setActive:YES error:&error])
+            {
+                OSMIUM_LOGW("OsmiumAudio", "AVAudioSession activate failed: %s", error.localizedDescription.UTF8String);
+            }
+
+            AVAudioEngine* engine = [[AVAudioEngine alloc] init];
+            // AVAudioSourceNode rejects interleaved PCM (AudioUnit -10868), so use the
+            // standard de-interleaved layout: two mono float buffers per render block.
+            AVAudioFormat* format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:kTargetRate
+                                                                                   channels:kTargetChannels];
+            if (!format)
+            {
+                m_PlaybackFailed = true;
+                return false;
+            }
+
+            IOSAudioEngine* self = this;
+            AVAudioSourceNode* source = [[AVAudioSourceNode alloc] initWithFormat:format
+                renderBlock:^OSStatus(BOOL* isSilence, const AudioTimeStamp* /*ts*/,
+                                      AVAudioFrameCount frameCount, AudioBufferList* outputData) {
+                    const uint32_t want = static_cast<uint32_t>(frameCount);
+                    uint32_t read = self->m_Read.load(std::memory_order_acquire);
+                    const uint32_t write = self->m_Write.load(std::memory_order_acquire);
+                    const uint32_t avail = (write - read) & kRingMask;
+
+                    if (!self->m_Playing && avail >= kPrimeFrames) self->m_Playing = true;
+                    if (self->m_Playing && avail < 480) self->m_Playing = false;
+
+                    const bool play = self->m_Playing && !self->m_Muted.load(std::memory_order_relaxed);
+                    const uint32_t take = play ? std::min(avail, want) : 0;
+
+                    for (uint32_t b = 0; b < outputData->mNumberBuffers; ++b)
+                    {
+                        float* dst = static_cast<float*>(outputData->mBuffers[b].mData);
+                        if (!dst) continue;
+                        const bool right = (b == 1);
+                        for (uint32_t i = 0; i < want; ++i)
+                        {
+                            float v = 0.0f;
+                            if (i < take)
+                            {
+                                v = self->m_Ring[((read + i) * 2 + (right ? 1 : 0)) % (kRingFrames * 2)];
+                            }
+                            dst[i] = v;
+                        }
+                    }
+                    self->m_Read.store((read + want) & kRingMask, std::memory_order_release);
+                    if (take == 0) *isSilence = YES;
+                    return noErr;
+                }];
+
+            [engine attachNode:source];
+            [engine connect:source to:engine.mainMixerNode format:format];
+            [engine prepare];
+            if (![engine startAndReturnError:&error])
+            {
+                OSMIUM_LOGE("OsmiumAudio", "AVAudioEngine start failed: %s", error.localizedDescription.UTF8String);
+                m_PlaybackFailed = true;
+                return false;
+            }
+            m_EngineHandle = (__bridge_retained void*)engine;
+            m_SourceHandle = (__bridge_retained void*)source;
+            OSMIUM_LOGI("OsmiumAudio", "playback started (session %.0f Hz -> mixer 48 kHz)",
+                        [session sampleRate]);
+            return true;
+        }
+        @catch (NSException* ex)
+        {
+            OSMIUM_LOGE("OsmiumAudio", "AVAudioEngine threw %s: %s (audio disabled)",
+                        ex.name.UTF8String, ex.reason.UTF8String);
+            m_PlaybackFailed = true;
             return false;
         }
-        m_EngineHandle = (__bridge_retained void*)engine;
-        m_SourceHandle = (__bridge_retained void*)source;
-        OSMIUM_LOGI("OsmiumAudio", "playback started (in %.0f Hz, out %d Hz)",
-                    [session sampleRate], kTargetRate);
-        return true;
     }
 
     void IOSAudioEngine::StopPlayback()
@@ -326,6 +348,8 @@ namespace osmium::mobile
             converter = [[AVAudioConverter alloc] initFromFormat:inFormat toFormat:target];
         }
         IOSAudioEngine* self = this;
+        @try
+        {
         [input installTapOnBus:0 bufferSize:tapFrames format:inFormat
                          block:^(AVAudioPCMBuffer* _Nonnull buffer, AVAudioTime* _Nonnull /*when*/) {
             if (!self->m_MicEnabled.load(std::memory_order_acquire) || !self->m_MicCb) return;
@@ -367,6 +391,12 @@ namespace osmium::mobile
                 self->m_MicCb(out, static_cast<uint16_t>(encoded), kTargetRate, 1, static_cast<uint16_t>(frames));
             }
         }];
+        }
+        @catch (NSException* ex)
+        {
+            OSMIUM_LOGW("OsmiumAudio", "mic tap install failed: %s", ex.reason.UTF8String);
+            return false;
+        }
         m_TapInstalled = (__bridge_retained void*)input;
         return true;
     }

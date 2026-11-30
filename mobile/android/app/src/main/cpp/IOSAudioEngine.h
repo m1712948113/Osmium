@@ -74,7 +74,8 @@ namespace osmium::mobile
         uint32_t m_ExpectedSeq = 0;
         bool m_Stop = false;
         bool m_Priming = true;
-        bool m_Playing = false; // true once the ring holds >= kPrimeFrames
+        bool m_Playing = false;
+        bool m_PlaybackFailed = false; // AVAudioEngine refused the format; audio disabled // true once the ring holds >= kPrimeFrames
         uint64_t m_FirstArrivalUs = 0;
         uint64_t m_LastArrivalUs = 0;
         double m_JitterUs = 8000.0;
