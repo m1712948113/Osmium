@@ -26,7 +26,7 @@ namespace osmium::mobile
         };
 
         // Accepts both wire formats: Annex-B (00 00 01 start codes) and AVCC
-        // (4-byte big-endian length prefixes). Returns false when neither fits.
+        // (4-byte big-endian length prefixes).
         bool ParseNals(const uint8_t* data, size_t size, std::vector<NalUnit>& out, bool& outAvcc)
         {
             out.clear();
@@ -66,7 +66,6 @@ namespace osmium::mobile
                 return !out.empty();
             }
 
-            // AVCC
             size_t offset = 0;
             while (offset + 4 <= size)
             {
@@ -74,7 +73,7 @@ namespace osmium::mobile
                                      (static_cast<uint32_t>(data[offset + 1]) << 16) |
                                      (static_cast<uint32_t>(data[offset + 2]) << 8) |
                                      static_cast<uint32_t>(data[offset + 3]);
-                if (len == 0 || offset + 4 + len > size) { out.clear(); return false; }
+                if (len == 0 || offset + 4u + len > size) { out.clear(); return false; }
                 out.push_back({data + offset + 4, len});
                 offset += 4 + len;
             }
@@ -157,10 +156,14 @@ namespace osmium::mobile
     {
         std::lock_guard<std::mutex> lock(m_Mutex);
         DestroySessionLocked();
+        DestroyFormatLocked();
         m_Target = nullptr;
         m_HasSurface.store(false, std::memory_order_release);
     }
 
+    // NOTE: only the decompression session. The format description outlives a
+    // session rebuild — destroying it here was the bug that made every
+    // EnsureSessionLocked() bail out before VTDecompressionSessionCreate().
     void IOSVideoDecoder::DestroySessionLocked()
     {
         if (m_Session)
@@ -170,18 +173,27 @@ namespace osmium::mobile
             CFRelease(static_cast<VTDecompressionSessionRef>(m_Session));
             m_Session = nullptr;
         }
+        m_SessionCodec = 0;
+        m_SessionWidth = 0;
+        m_SessionHeight = 0;
+    }
+
+    void IOSVideoDecoder::DestroyFormatLocked()
+    {
         if (m_Format)
         {
             CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
             m_Format = nullptr;
         }
+        m_FormatCodec = 0;
+        m_FormatWidth = 0;
+        m_FormatHeight = 0;
     }
 
     bool IOSVideoDecoder::EnsureFormatLocked(const AssembledVideoFrame& frame)
     {
         std::vector<NalUnit> nals;
         bool avcc = false;
-        m_DiagDecodeCalls.fetch_add(1, std::memory_order_relaxed);
         if (!ParseNals(frame.payload.data(), frame.payload.size(), nals, avcc))
         {
             m_DiagWireFormat.store(0, std::memory_order_relaxed);
@@ -194,7 +206,6 @@ namespace osmium::mobile
         uint8_t codec = frame.codecId;
         if (codec != kCodecH264 && codec != kCodecHEVC)
         {
-            // Sniff the codec from the NAL types when the header did not carry it.
             int h264Ps = 0, hevcPs = 0;
             for (const auto& n : nals)
             {
@@ -206,7 +217,7 @@ namespace osmium::mobile
             codec = (hevcPs > h264Ps) ? kCodecHEVC : kCodecH264;
         }
 
-        std::vector<std::vector<uint8_t>> ps; // ordered parameter sets
+        std::vector<std::vector<uint8_t>> ps;
         if (codec == kCodecHEVC)
         {
             for (int want : {32, 33, 34})
@@ -227,26 +238,23 @@ namespace osmium::mobile
                 }
             }
         }
-
         m_DiagPs.store(static_cast<int32_t>(ps.size()), std::memory_order_relaxed);
 
-        // Parameter sets travel with keyframes, but a late-joining client can
-        // miss them: fall back to the last ones we saw.
         if (ps.size() < (codec == kCodecHEVC ? 3u : 2u))
         {
-            if (m_CachedPsCodec == codec && !m_CachedPs.empty())
-            {
-                ps = m_CachedPs;
-            }
-            else
-            {
-                return false;
-            }
+            if (m_CachedPsCodec == codec && !m_CachedPs.empty()) ps = m_CachedPs;
+            else return false;
         }
         else
         {
             m_CachedPs = ps;
             m_CachedPsCodec = codec;
+        }
+
+        // Reuse an existing description when nothing changed.
+        if (m_Format && m_FormatCodec == codec && m_FormatWidth == frame.width && m_FormatHeight == frame.height)
+        {
+            return true;
         }
 
         std::vector<const uint8_t*> ptrs;
@@ -273,17 +281,23 @@ namespace osmium::mobile
                         static_cast<unsigned>(nals.size()), static_cast<int>(st));
             return false;
         }
-        if (m_Format) CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
+
+        DestroySessionLocked();   // new description invalidates the old session
+        DestroyFormatLocked();
         m_Format = (void*)desc;
         m_FormatCodec = codec;
+        m_FormatWidth = frame.width;
+        m_FormatHeight = frame.height;
         m_DiagFormatOk.fetch_add(1, std::memory_order_relaxed);
+        OSMIUM_LOGI("OsmiumVideoDec", "format ready: codec=%u %ux%u ps=%u wire=%d",
+                    static_cast<unsigned>(codec), static_cast<unsigned>(frame.width),
+                    static_cast<unsigned>(frame.height), static_cast<unsigned>(ps.size()), avcc ? 2 : 1);
         return true;
     }
 
     bool IOSVideoDecoder::EnsureSessionLocked(uint8_t codecId, uint16_t width, uint16_t height)
     {
-        if (m_Session && m_Format && m_LastFormatCodec == codecId &&
-            m_LastFormatWidth == width && m_LastFormatHeight == height)
+        if (m_Session && m_SessionCodec == codecId && m_SessionWidth == width && m_SessionHeight == height)
         {
             return true;
         }
@@ -291,43 +305,57 @@ namespace osmium::mobile
         DestroySessionLocked();
         if (!m_Format) return false;
 
-        CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                                                 &kCFTypeDictionaryKeyCallBacks,
-                                                                 &kCFTypeDictionaryValueCallBacks);
         const int32_t pixelFormat = kCVPixelFormatType_32BGRA;
-        CFNumberRef formatNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
-        CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, formatNum);
-        CFRelease(formatNum);
-        CFMutableDictionaryRef ioSurface = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
-                                                                     &kCFTypeDictionaryKeyCallBacks,
-                                                                     &kCFTypeDictionaryValueCallBacks);
-        CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, ioSurface);
-        CFRelease(ioSurface);
-
         VTDecompressionOutputCallbackRecord cb{};
         cb.decompressionOutputCallback = OutputCallback;
         cb.decompressionOutputRefCon = nullptr;
 
+        OSStatus st = noErr;
         VTDecompressionSessionRef session = nullptr;
-        const OSStatus st = VTDecompressionSessionCreate(kCFAllocatorDefault,
-                                                         static_cast<CMVideoFormatDescriptionRef>(m_Format),
-                                                         nullptr, attrs, &cb, &session);
-        CFRelease(attrs);
+
+        for (int attempt = 0; attempt < 2 && session == nullptr; ++attempt)
+        {
+            CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                     &kCFTypeDictionaryKeyCallBacks,
+                                                                     &kCFTypeDictionaryValueCallBacks);
+            CFNumberRef formatNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
+            CFDictionarySetValue(attrs, kCVPixelBufferPixelFormatTypeKey, formatNum);
+            CFRelease(formatNum);
+            if (attempt == 0)
+            {
+                CFMutableDictionaryRef ioSurface = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                                                             &kCFTypeDictionaryKeyCallBacks,
+                                                                             &kCFTypeDictionaryValueCallBacks);
+                CFDictionarySetValue(attrs, kCVPixelBufferIOSurfacePropertiesKey, ioSurface);
+                CFRelease(ioSurface);
+            }
+
+            st = VTDecompressionSessionCreate(kCFAllocatorDefault,
+                                              static_cast<CMVideoFormatDescriptionRef>(m_Format),
+                                              nullptr, attrs, &cb, &session);
+            CFRelease(attrs);
+            if (st != noErr || !session)
+            {
+                OSMIUM_LOGW("OsmiumVideoDec", "VTDecompressionSessionCreate attempt %d failed: %d",
+                            attempt, static_cast<int>(st));
+                session = nullptr;
+            }
+        }
+
         m_DiagVtStatus.store(static_cast<int32_t>(st), std::memory_order_relaxed);
         if (st != noErr || !session)
         {
-            OSMIUM_LOGE("OsmiumVideoDec", "VTDecompressionSessionCreate failed: %d", static_cast<int>(st));
             m_SurfaceStale.store(true, std::memory_order_release);
             return false;
         }
         VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
         m_Session = session;
-        m_LastFormatCodec = codecId;
-        m_LastFormatWidth = width;
-        m_LastFormatHeight = height;
+        m_SessionCodec = codecId;
+        m_SessionWidth = width;
+        m_SessionHeight = height;
         m_DiagSessionOk.fetch_add(1, std::memory_order_relaxed);
-        OSMIUM_LOGI("OsmiumVideoDec", "VT session ready: codec=%u %ux%u", static_cast<unsigned>(codecId),
-                    static_cast<unsigned>(width), static_cast<unsigned>(height));
+        OSMIUM_LOGI("OsmiumVideoDec", "VT session ready: codec=%u %ux%u",
+                    static_cast<unsigned>(codecId), static_cast<unsigned>(width), static_cast<unsigned>(height));
         return true;
     }
 
@@ -344,11 +372,16 @@ namespace osmium::mobile
             m_HasSurface.store(false, std::memory_order_release);
             return 0;
         }
+
+        if (frame.width) m_Width.store(frame.width, std::memory_order_relaxed);
+        if (frame.height) m_Height.store(frame.height, std::memory_order_relaxed);
+        if (frame.codecId) m_CodecId.store(frame.codecId, std::memory_order_relaxed);
+        m_DiagDecodeCalls.fetch_add(1, std::memory_order_relaxed);
         if (frame.isKeyFrame) m_DiagKeyFrames.fetch_add(1, std::memory_order_relaxed);
 
         const bool needFormat = frame.isKeyFrame &&
-            (m_Format == nullptr || m_LastFormatCodec != frame.codecId ||
-             m_LastFormatWidth != frame.width || m_LastFormatHeight != frame.height);
+            (m_Format == nullptr || m_FormatWidth != frame.width || m_FormatHeight != frame.height ||
+             (frame.codecId && m_FormatCodec != frame.codecId));
         if (needFormat && !EnsureFormatLocked(frame))
         {
             m_WaitForKeyFrame.store(true, std::memory_order_relaxed);
@@ -359,6 +392,7 @@ namespace osmium::mobile
             m_WaitForKeyFrame.store(true, std::memory_order_relaxed);
             return 0;
         }
+
         const uint8_t codec = frame.codecId == kCodecHEVC ? kCodecHEVC
                             : frame.codecId == kCodecH264 ? kCodecH264
                             : m_FormatCodec;
@@ -446,10 +480,6 @@ namespace osmium::mobile
         std::lock_guard<std::mutex> lock(m_Mutex);
         m_WaitForKeyFrame.store(true, std::memory_order_relaxed);
         DestroySessionLocked();
-        if (m_Format)
-        {
-            CFRelease(static_cast<CMVideoFormatDescriptionRef>(m_Format));
-            m_Format = nullptr;
-        }
+        DestroyFormatLocked();
     }
 }

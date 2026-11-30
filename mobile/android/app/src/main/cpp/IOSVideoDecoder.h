@@ -24,8 +24,8 @@ namespace osmium::mobile
 
     // iOS counterpart of AndroidVideoDecoder: decodes H.264/HEVC with
     // VideoToolbox and hands every decoded CVPixelBuffer to the render target
-    // registered as the current "surface" (an OsmiumTexture from
-    // OsmiumEnginePlugin.mm, which Flutter samples through a FlutterTexture).
+    // registered as the current "surface" (an OsmiumTexture owned by
+    // OsmiumEnginePlugin.mm, sampled by Flutter through a FlutterTexture).
     class IOSVideoDecoder
     {
     public:
@@ -58,6 +58,7 @@ namespace osmium::mobile
 
     private:
         void DestroySessionLocked();
+        void DestroyFormatLocked();
         bool EnsureFormatLocked(const AssembledVideoFrame& frame);
         bool EnsureSessionLocked(uint8_t codecId, uint16_t width, uint16_t height);
 
@@ -66,9 +67,17 @@ namespace osmium::mobile
         void* m_Format = nullptr;
         void* m_Target = nullptr;
 
+        // Description and session are tracked separately: a session rebuild must
+        // never invalidate the format description it was created from.
+        uint8_t m_FormatCodec = 0;
+        uint32_t m_FormatWidth = 0;
+        uint32_t m_FormatHeight = 0;
+        uint8_t m_SessionCodec = 0;
+        uint32_t m_SessionWidth = 0;
+        uint32_t m_SessionHeight = 0;
+
         std::vector<std::vector<uint8_t>> m_CachedPs;
         uint8_t m_CachedPsCodec = 0;
-        uint8_t m_FormatCodec = 0;
 
         std::atomic<bool> m_WaitForKeyFrame{true};
         std::atomic<bool> m_HasSurface{false};
@@ -77,9 +86,6 @@ namespace osmium::mobile
         std::atomic<uint32_t> m_Width{0};
         std::atomic<uint32_t> m_Height{0};
         std::atomic<uint32_t> m_RenderedFrames{0};
-        uint32_t m_LastFormatCodec = 0;
-        uint32_t m_LastFormatWidth = 0;
-        uint32_t m_LastFormatHeight = 0;
 
         std::atomic<int32_t> m_DiagDecodeCalls{0};
         std::atomic<int32_t> m_DiagKeyFrames{0};
