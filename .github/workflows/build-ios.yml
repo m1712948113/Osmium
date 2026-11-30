@@ -24,7 +24,7 @@ jobs:
   # ---------------------------------------------------------------------------
   engine:
     name: Engine (arm64)
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,7 +68,7 @@ jobs:
   ipa:
     name: IPA (unsigned)
     needs: engine
-    runs-on: xcode-27
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
