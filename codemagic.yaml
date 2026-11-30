@@ -1,0 +1,51 @@
+workflows:
+  ios-unsigned:
+    name: Osmium iOS unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      flutter: 3.47.9
+      xcode: latest
+      cocoapods: default
+    cache:
+      cache_paths:
+        - ~/.pub-cache
+    scripts:
+      - name: Fetch submodules
+        script: |
+          set -e
+          git submodule update --init --recursive
+      - name: Build native engine (VideoToolbox + opus + mbedTLS)
+        script: |
+          set -e
+          cmake -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_BUILD_TYPE=Release \
+            native/ios
+          cmake --build build-ios --config Release --target osmium_mobile_engine -- -quiet
+          LIB=$(find build-ios -name 'libosmium_mobile_engine.a' | head -n 1)
+          OPUS=$(find build-ios -name 'libopus.a' | head -n 1)
+          MBED=$(find build-ios -name 'libmbedcrypto.a' | head -n 1)
+          test -n "$LIB" && test -n "$OPUS" && test -n "$MBED"
+          mkdir -p mobile/ios_engine/ios
+          libtool -static -o mobile/ios_engine/ios/libosmium_mobile_engine.a "$LIB" "$OPUS" "$MBED"
+          echo "engine ok: $(lipo -info mobile/ios_engine/ios/libosmium_mobile_engine.a)"
+      - name: Flutter iOS build + package IPA
+        script: |
+          set -e
+          cd mobile
+          flutter create --platforms=ios --org com.osmium --project-name osmium_mobile .
+          sed -i '' "s/^# platform :ios.*/platform :ios, '16.0'/" ios/Podfile || true
+          sed -i '' "s/^platform :ios.*/platform :ios, '16.0'/" ios/Podfile || true
+          flutter pub get
+          flutter build ios --release --no-codesign
+          rm -rf Payload && mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry Osmium-iOS-unsigned.ipa Payload
+          shasum -a 256 Osmium-iOS-unsigned.ipa
+    artifacts:
+      - mobile/Osmium-iOS-unsigned.ipa
+      - mobile/build/ios/iphoneos/Runner.app
