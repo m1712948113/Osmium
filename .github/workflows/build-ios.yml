@@ -94,7 +94,7 @@ jobs:
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
-          cache: true
+          cache: false   # saving the SDK cache costs ~10 min on Intel runners
 
       - name: Generate iOS runner project
         working-directory: mobile
