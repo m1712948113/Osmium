@@ -1,17 +1,19 @@
 #include "OsmiumMobileApi.h"
-#include "AndroidAudioEngine.h"
-#include "AndroidVideoDecoder.h"
 #include "MobileCrypto.h"
+#include "MobilePlatform.h"
 #include "MobileTransport.h"
 #include "OsmiumProtocol.h"
 #include "VideoDecodeGate.h"
 #include "VideoReassembler.h"
 
-#include <android/log.h>
-#include <android/native_window.h>
-#include <android/native_window_jni.h>
-#include <jni.h>
+#if defined(__ANDROID__)
+#include "AndroidAudioEngine.h"
+#include "AndroidVideoDecoder.h"
 #include <sys/resource.h>
+#else
+#include "IOSAudioEngine.h"
+#include "IOSVideoDecoder.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -24,28 +26,27 @@
 #include <thread>
 #include <vector>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OsmiumMobileApi", __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "OsmiumMobileApi", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OsmiumMobileApi", __VA_ARGS__)
+#define LOGI(...) OSMIUM_LOGI("OsmiumMobileApi", __VA_ARGS__)
+#define LOGW(...) OSMIUM_LOGW("OsmiumMobileApi", __VA_ARGS__)
+#define LOGE(...) OSMIUM_LOGE("OsmiumMobileApi", __VA_ARGS__)
 
 namespace
 {
     using namespace osmium::mobile;
 
-    // Surface handle registry managed via JNI from Kotlin VideoSurfaceBridge
-    std::mutex g_SurfaceMutex;
-    int64_t g_NextSurfaceId = 1;
-    std::map<int64_t, ANativeWindow*> g_Surfaces;
+#if defined(__ANDROID__)
+    using PlatformVideoDecoder = AndroidVideoDecoder;
+    using PlatformAudioEngine = AndroidAudioEngine;
+#else
+    using PlatformVideoDecoder = IOSVideoDecoder;
+    using PlatformAudioEngine = IOSAudioEngine;
+#endif
 
-    ANativeWindow* AcquireSurfaceById(int64_t id)
-    {
-        if (id <= 0) return nullptr;
-        std::lock_guard<std::mutex> lock(g_SurfaceMutex);
-        auto it = g_Surfaces.find(id);
-        if (it == g_Surfaces.end() || !it->second) return nullptr;
-        ANativeWindow_acquire(it->second);
-        return it->second;
-    }
+    // Surface handles live in MobileSurfaceAndroid.cpp / OsmiumSurfaceIOS.mm;
+    // both sides expose AcquireSurface / ReleaseSurface / RegisterSurface.
+    using osmium::mobile::AcquireSurface;
+    using osmium::mobile::ReleaseSurface;
+    using osmium::mobile::SurfaceHandle;
 
     struct QueuedEvent
     {
@@ -61,8 +62,8 @@ namespace
         std::mutex audioAttachMutex;
         std::atomic<bool> audioMuted{false};
         OsmiumMobileClientConfig config{};
-        AndroidVideoDecoder decoder;
-        AndroidAudioEngine audio;
+        PlatformVideoDecoder decoder;
+        PlatformAudioEngine audio;
         VideoReassembler reassembler;
 
         std::atomic<bool> stopFlag{false};
@@ -242,7 +243,7 @@ namespace
 
     void RecvLoop(MobileSessionContext* ctx)
     {
-        setpriority(PRIO_PROCESS, 0, -10);
+        BoostThreadPriority(-10);
         uint64_t lastPingMs = 0;
         uint64_t lastReportedRttSeq = 0;
         uint64_t lastStatsMs = MobileTransport::NowMillis();
@@ -471,7 +472,7 @@ namespace
     {
         if (!ctx || !audioTransport) return;
         // Strictly below video RecvLoop (-10) and DecodeLoop (-6) so audio can NEVER starve video.
-        setpriority(PRIO_PROCESS, 0, -4);
+        BoostThreadPriority(-4);
         std::vector<uint8_t> plain;
         uint64_t lastAudioPingMs = 0;
 
@@ -574,7 +575,7 @@ namespace
 
     void DecodeLoop(MobileSessionContext* ctx)
     {
-        setpriority(PRIO_PROCESS, 0, -6);
+        BoostThreadPriority(-6);
         uint64_t lastWatchdogRecoverMs = 0;
         uint32_t watchdogRecoverCount = 0;
         uint64_t lastSurfaceRebindReqMs = 0;
@@ -735,51 +736,6 @@ namespace
                 ctx->RequestIdr(220);
             }
         }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// JNI Surface Bridge (called from Kotlin VideoSurfaceBridge.kt)
-// ---------------------------------------------------------------------------
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_osmium_osmium_1mobile_VideoSurfaceBridge_nativeRegisterSurface(
-    JNIEnv* env,
-    jobject /*thiz*/,
-    jobject surface)
-{
-    if (!surface) return 0;
-    ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
-    if (!window) return 0;
-    std::lock_guard<std::mutex> lock(g_SurfaceMutex);
-    int64_t id = g_NextSurfaceId++;
-    g_Surfaces[id] = window;
-    LOGI("Registered ANativeWindow id=%lld (%dx%d)",
-         static_cast<long long>(id),
-         ANativeWindow_getWidth(window),
-         ANativeWindow_getHeight(window));
-    return id;
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_osmium_osmium_1mobile_VideoSurfaceBridge_nativeUnregisterSurface(
-    JNIEnv* /*env*/,
-    jobject /*thiz*/,
-    jlong handleId)
-{
-    ANativeWindow* window = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_SurfaceMutex);
-        auto it = g_Surfaces.find(handleId);
-        if (it != g_Surfaces.end())
-        {
-            window = it->second;
-            g_Surfaces.erase(it);
-        }
-    }
-    if (window)
-    {
-        ANativeWindow_release(window);
-        LOGI("Unregistered ANativeWindow id=%lld", static_cast<long long>(handleId));
     }
 }
 
@@ -1001,11 +957,11 @@ extern "C"
         ctx->transport = static_cast<MobileTransport*>(transport);
         ctx->config = *cfg;
 
-        ANativeWindow* win = AcquireSurfaceById(surfaceHandleId);
+        SurfaceHandle win = AcquireSurface(surfaceHandleId);
         if (win)
         {
             ctx->decoder.SetSurface(win);
-            ANativeWindow_release(win);
+            ReleaseSurface(win);
         }
 
         ctx->audioMuted.store(cfg->enableAudio == 0, std::memory_order_release);
@@ -1088,11 +1044,11 @@ extern "C"
     {
         if (!session) return;
         auto* ctx = static_cast<MobileSessionContext*>(session);
-        ANativeWindow* win = AcquireSurfaceById(surfaceHandleId);
+        SurfaceHandle win = AcquireSurface(surfaceHandleId);
         ctx->decoder.SetSurface(win);
         if (win)
         {
-            ANativeWindow_release(win);
+            ReleaseSurface(win);
             {
                 std::lock_guard<std::mutex> lock(ctx->frameQueueMutex);
                 ctx->frameQueue.clear();

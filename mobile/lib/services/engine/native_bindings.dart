@@ -410,9 +410,13 @@ class NativeBindings {
 
   static NativeBindings? tryLoad() {
     if (_instance != null) return _instance;
-    if (!Platform.isAndroid) return null;
+    if (!Platform.isAndroid && !Platform.isIOS) return null;
     try {
-      final lib = DynamicLibrary.open('libosmium_mobile_engine.so');
+      // Android ships a shared library inside the APK; iOS links the engine
+      // statically, so its symbols live in the main executable image.
+      final lib = Platform.isIOS
+          ? DynamicLibrary.process()
+          : DynamicLibrary.open('libosmium_mobile_engine.so');
       _instance = NativeBindings._(lib);
       return _instance;
     } catch (_) {

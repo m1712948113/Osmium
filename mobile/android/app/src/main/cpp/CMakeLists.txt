@@ -31,6 +31,7 @@ add_subdirectory("${OSMIUM_MBEDTLS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls" E
 
 add_library(osmium_mobile_engine SHARED
     MobileCrypto.cpp
+    MobileSurfaceAndroid.cpp
     MobileTransport.cpp
     VideoReassembler.cpp
     AndroidVideoDecoder.cpp

@@ -65,6 +65,10 @@ class NativeGamepadEvent extends NativeInputEvent {
 }
 
 class PlatformBridge {
+  /// Both mobile platforms expose the native surface/texture bridge; only
+  /// desktop and web fall back to the stub behaviour.
+  static bool get _nativePlatform => Platform.isAndroid || Platform.isIOS;
+
   static const _methodChannel = MethodChannel('com.osmium.mobile/native');
   static const _eventChannel = EventChannel('com.osmium.mobile/input_events');
   static const _deepLinkChannel = EventChannel('com.osmium.mobile/deep_links');
@@ -73,7 +77,7 @@ class PlatformBridge {
   Stream<String>? _deepLinks;
 
   Stream<String> get deepLinks {
-    if (!Platform.isAndroid) {
+    if (!_nativePlatform) {
       return const Stream.empty();
     }
     _deepLinks ??= _deepLinkChannel
@@ -84,7 +88,7 @@ class PlatformBridge {
   }
 
   Future<String?> getInitialDeepLink() async {
-    if (!Platform.isAndroid) return null;
+    if (!_nativePlatform) return null;
     try {
       final res = await _methodChannel.invokeMethod<String>(
         'getInitialDeepLink',
@@ -109,12 +113,12 @@ class PlatformBridge {
   }
 
   Future<int?> getAppVersionCode() async {
-    if (!Platform.isAndroid) return null;
+    if (!_nativePlatform) return null;
     return _methodChannel.invokeMethod<int>('getAppVersionCode');
   }
 
   Stream<NativeInputEvent> get events {
-    if (!Platform.isAndroid) {
+    if (!_nativePlatform) {
       return const Stream.empty();
     }
     _events ??= _eventChannel
@@ -169,7 +173,7 @@ class PlatformBridge {
     int width = 1920,
     int height = 1080,
   }) async {
-    if (!Platform.isAndroid) return null;
+    if (!_nativePlatform) return null;
     try {
       final res = await _methodChannel.invokeMapMethod<String, dynamic>(
         'createSurface',
@@ -186,7 +190,7 @@ class PlatformBridge {
   }
 
   Future<void> resizeSurface({required int width, required int height}) async {
-    if (!Platform.isAndroid) return;
+    if (!_nativePlatform) return;
     try {
       await _methodChannel.invokeMethod('resizeSurface', {
         'width': width,
@@ -196,7 +200,7 @@ class PlatformBridge {
   }
 
   Future<int> rebindSurface() async {
-    if (!Platform.isAndroid) return 0;
+    if (!_nativePlatform) return 0;
     try {
       return await _methodChannel.invokeMethod<int>('rebindSurface') ?? 0;
     } catch (_) {
@@ -205,14 +209,14 @@ class PlatformBridge {
   }
 
   Future<void> destroySurface() async {
-    if (!Platform.isAndroid) return;
+    if (!_nativePlatform) return;
     try {
       await _methodChannel.invokeMethod('destroySurface');
     } catch (_) {}
   }
 
   Future<bool> setPointerCapture(bool enabled) async {
-    if (!Platform.isAndroid) return false;
+    if (!_nativePlatform) return false;
     try {
       return await _methodChannel.invokeMethod<bool>('setPointerCapture', {
             'enabled': enabled,
@@ -224,7 +228,7 @@ class PlatformBridge {
   }
 
   Future<void> setImmersiveMode(bool enabled) async {
-    if (!Platform.isAndroid) return;
+    if (!_nativePlatform) return;
     try {
       await _methodChannel.invokeMethod('setImmersiveMode', {
         'enabled': enabled,
@@ -234,7 +238,7 @@ class PlatformBridge {
 
   /// 0 = follow the system rotation setting, 1 = portrait, 2 = landscape.
   Future<void> setOrientationLock(int mode) async {
-    if (!Platform.isAndroid) return;
+    if (!_nativePlatform) return;
     try {
       await _methodChannel.invokeMethod('setOrientationLock', {'mode': mode});
     } catch (_) {}

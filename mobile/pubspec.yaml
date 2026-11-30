@@ -21,6 +21,10 @@ dependencies:
   ffi: ^2.1.4
   permission_handler: ^11.4.0
   mobile_scanner: ^7.5.0
+  # iOS-only native engine bridge (VideoToolbox + AVAudioEngine); the .a it
+  # links is produced by the "engine" job in .github/workflows/build-ios.yml.
+  osmium_engine_ios:
+    path: ios_engine
 
 dev_dependencies:
   flutter_test:

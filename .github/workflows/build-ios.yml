@@ -1,0 +1,136 @@
+name: Build iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: "release (optimised) or debug"
+        type: choice
+        options: [release, debug]
+        default: release
+  push:
+    tags: ['ios-v*']
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: "3.47.9"
+  MIN_IOS: "16.0"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) Compile the native engine for iOS. Fast loop for C++/ObjC++ work.
+  # ---------------------------------------------------------------------------
+  engine:
+    name: Engine (arm64)
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cmake -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=${{ env.MIN_IOS }} \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_BUILD_TYPE=Release \
+            native/ios
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cmake --build build-ios --config Release --target osmium_mobile_engine -- -quiet
+
+      - name: Stage library
+        run: |
+          set -euo pipefail
+          LIB=$(find build-ios -name 'libosmium_mobile_engine.a' | head -n 1)
+          test -n "$LIB"
+          mkdir -p mobile/ios_engine/ios
+          cp "$LIB" mobile/ios_engine/ios/libosmium_mobile_engine.a
+          lipo -info mobile/ios_engine/ios/libosmium_mobile_engine.a
+          nm -gU mobile/ios_engine/ios/libosmium_mobile_engine.a | grep -c OsmiumMobile_ || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-ios-arm64
+          path: mobile/ios_engine/ios/libosmium_mobile_engine.a
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 2) Flutter app + IPA packaging.
+  # ---------------------------------------------------------------------------
+  ipa:
+    name: IPA (unsigned)
+    needs: engine
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine-ios-arm64
+          path: mobile/ios_engine/ios
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Generate iOS runner project
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          flutter create --platforms=ios --org com.osmium --project-name osmium_mobile .
+          /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion ${{ env.MIN_IOS }}" ios/Runner/Info.plist 2>/dev/null || true
+          sed -i '' "s/^# platform :ios.*/platform :ios, '${{ env.MIN_IOS }}'/" ios/Podfile
+          sed -i '' "s/^platform :ios.*/platform :ios, '${{ env.MIN_IOS }}'/" ios/Podfile
+
+      - name: Inject privacy strings
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          P=ios/Runner/Info.plist
+          add() { /usr/libexec/PlistBuddy -c "Add :$1 string $2" "$P" 2>/dev/null || /usr/libexec/PlistBuddy -c "Set :$1 $2" "$P"; }
+          add NSCameraUsageDescription "Scan a QR code to sign in to Osmium"
+          add NSMicrophoneUsageDescription "Stream microphone audio to the remote host"
+          add NSLocalNetworkUsageDescription "Connect directly to Osmium hosts on your local network"
+          add NSPhotoLibraryAddUsageDescription "Save session screenshots"
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$P" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _osmium._tcp" "$P" 2>/dev/null || true
+
+      - name: Pod install + build
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build ios --${{ inputs.build_mode || 'release' }} --no-codesign
+
+      - name: Package unsigned IPA
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          APP=build/ios/iphoneos/Runner.app
+          test -d "$APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Osmium-iOS-unsigned.ipa Payload
+          shasum -a 256 Osmium-iOS-unsigned.ipa | tee Osmium-iOS-unsigned.ipa.sha256
+          du -h Osmium-iOS-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Osmium-iOS-unsigned
+          path: |
+            mobile/Osmium-iOS-unsigned.ipa
+            mobile/Osmium-iOS-unsigned.ipa.sha256
+          retention-days: 14
