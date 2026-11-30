@@ -236,6 +236,17 @@ class PlatformBridge {
     } catch (_) {}
   }
 
+  Future<String> gamepadStatus() async {
+    if (!_nativePlatform) return '';
+    try {
+      final res = await _methodChannel.invokeMapMethod<String, dynamic>('gamepadStatus');
+      if (res == null) return '';
+      return 'ctr=' + (res['controllers']?.toString() ?? '?') + ' ev=' + (res['events']?.toString() ?? '?');
+    } catch (_) {
+      return '';
+    }
+  }
+
   /// 0 = follow the system rotation setting, 1 = portrait, 2 = landscape.
   Future<void> setOrientationLock(int mode) async {
     if (!_nativePlatform) return;

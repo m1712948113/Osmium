@@ -25,6 +25,8 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
   late final RemoteSessionController _session;
   late final SessionSignals _signals;
   bool _panelOpen = false;
+  String _diagText = '';
+  Timer? _diagTimer;
   KeyboardOverlayMode _keyboardMode = KeyboardOverlayMode.none;
 
   @override
@@ -45,6 +47,15 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
     _signals = SessionSignals(_session);
 
     scheduleMicrotask(_startConnect);
+    _diagTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+      if (!mounted) return;
+      final engineText = _session.diagnosticsText;
+      final gpText = await ref.read(platformBridgeProvider).gamepadStatus();
+      final text = gpText.isEmpty ? engineText : '$engineText | $gpText';
+      if (mounted && text.isNotEmpty && text != _diagText) {
+        setState(() => _diagText = text);
+      }
+    });
   }
 
   Future<void> _startConnect() async {
@@ -92,6 +103,7 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
 
   @override
   void dispose() {
+    _diagTimer?.cancel();
     _signals.dispose();
     _session.dispose();
     super.dispose();
@@ -156,7 +168,9 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
       child: Scaffold(
         backgroundColor: Colors.black,
         resizeToAvoidBottomInset: false,
-        body: SessionView(
+        body: Stack(
+          children: [
+            SessionView(
           controller: _session,
           signals: _signals,
           settings: settings,
@@ -168,7 +182,27 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
           onKeyboardModeChanged: _setKeyboardMode,
           onSettingsChanged: _updateSettings,
           onDisconnect: _exitSession,
-          onRetry: _startConnect,
+              onRetry: _startConnect,
+            ),
+            if (_diagText.isNotEmpty)
+              Positioned(
+                left: 8,
+                bottom: 8,
+                right: 8,
+                child: IgnorePointer(
+                  child: Text(
+                    _diagText,
+                    maxLines: 3,
+                    style: const TextStyle(
+                      color: Color(0xCCFFFFFF),
+                      fontSize: 11,
+                      height: 1.25,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );

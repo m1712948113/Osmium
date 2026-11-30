@@ -91,6 +91,8 @@
     int64_t _surfaceHandle;
     FlutterEventSink _eventSink;
     BOOL _gamepadConfigured;
+    NSInteger _gamepadControllers;
+    NSInteger _gamepadEvents;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar
@@ -187,6 +189,7 @@
 {
     if (!controller) return;
     controller.handlerQueue = dispatch_get_main_queue();
+    _gamepadControllers = (NSInteger)[[GCController controllers] count];
     GCExtendedGamepad* pad = controller.extendedGamepad;
     if (pad)
     {
@@ -240,6 +243,7 @@
     const int ly = (int)lroundf(-pad.leftThumbstick.yAxis.value * 32767.0f);
     const int rx = (int)lroundf(pad.rightThumbstick.xAxis.value * 32767.0f);
     const int ry = (int)lroundf(-pad.rightThumbstick.yAxis.value * 32767.0f);
+    _gamepadEvents++;
     [self emitGamepadMask:mask lt:lt rt:rt lx:lx ly:ly rx:rx ry:ry connected:YES];
 }
 
@@ -318,6 +322,11 @@
     {
         NSString* build = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
         result(@([build longLongValue]));
+        return;
+    }
+    if ([@"gamepadStatus" isEqualToString:call.method])
+    {
+        result(@{ @"controllers": @(_gamepadControllers), @"events": @(_gamepadEvents) });
         return;
     }
     if ([@"getInitialDeepLink" isEqualToString:call.method]) { result(nil); return; }

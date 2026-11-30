@@ -285,6 +285,7 @@ class RemoteSessionController extends ChangeNotifier {
   bool _disposed = false;
   bool _cancelling = false;
   bool _hasReceivedFirstFrame = false;
+  int _gamepadEvents = 0;
   bool get hasReceivedFirstFrame => _hasReceivedFirstFrame;
 
   // `bridge_ready` reached means the host already holds a session handle for
@@ -332,6 +333,12 @@ class RemoteSessionController extends ChangeNotifier {
       _toastMessage = null;
       notifyListeners();
     }
+  }
+
+  /// Compact live diagnostics shown as a HUD while a session is running.
+  String get diagnosticsText {
+    final enginePart = engine.diagnostics(_sessionHandle);
+    return '$enginePart | gp=$_gamepadEvents';
   }
 
   void _emitToast(String msg) {
@@ -1545,6 +1552,7 @@ class RemoteSessionController extends ChangeNotifier {
         }
         break;
       case NativeGamepadEvent():
+        _gamepadEvents++;
         if (!_viewOnly) {
           engine.sendGamepad(
             _sessionHandle,

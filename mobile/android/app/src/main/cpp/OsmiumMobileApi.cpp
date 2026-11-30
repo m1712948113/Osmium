@@ -1026,6 +1026,31 @@ extern "C"
         return 1;
     }
 
+    int32_t OsmiumMobile_GetDiagnostics(void* session, char* out, int32_t cap)
+    {
+        if (!session || !out || cap <= 0) return 0;
+        auto* ctx = static_cast<MobileSessionContext*>(session);
+#if !defined(__ANDROID__)
+        const IOSAudioDiag a = ctx->audio.GetDiag();
+        const IOSVideoDiag v = ctx->decoder.GetDiag();
+        const int written = std::snprintf(out, static_cast<size_t>(cap),
+            "a:pk=%u dec=%u sc=%u st=%d err=%d | v:ren=%u fmt=%u sess=%u vt=%d | c:ch=%u fr=%u k=%u",
+            static_cast<unsigned>(a.packets), static_cast<unsigned>(a.decoded),
+            static_cast<unsigned>(a.scheduled), static_cast<int>(a.playState), static_cast<int>(a.lastError),
+            static_cast<unsigned>(ctx->diagRendered.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(v.formatOk), static_cast<unsigned>(v.sessionOk),
+            static_cast<int>(v.lastVtStatus),
+            static_cast<unsigned>(ctx->diagChunks.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(ctx->diagFrames.load(std::memory_order_relaxed)),
+            static_cast<unsigned>(ctx->diagKeyFrames.load(std::memory_order_relaxed)));
+        return written;
+#else
+        const int written = std::snprintf(out, static_cast<size_t>(cap), "a:pk=android v:ren=%u",
+            static_cast<unsigned>(ctx->diagRendered.load(std::memory_order_relaxed)));
+        return written;
+#endif
+    }
+
     int32_t OsmiumMobile_AttachAudioTransport(void* session, void* audioTransport)
     {
         if (!session || !audioTransport) return 0;

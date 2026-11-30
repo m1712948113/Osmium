@@ -168,6 +168,9 @@ OSMIUM_MOBILE_API int32_t OsmiumMobile_AttachAudioTransport(
     void* session,
     void* audioTransport);
 
+// Writes a compact ASCII diagnostics string; returns bytes written.
+OSMIUM_MOBILE_API int32_t OsmiumMobile_GetDiagnostics(void* session, char* out, int32_t cap);
+
 OSMIUM_MOBILE_API void OsmiumMobile_UpdateSurface(
     void* session,
     int64_t surfaceHandleId);

@@ -259,6 +259,12 @@ class NativeBindings {
           void Function(Pointer<Void>)
         >('OsmiumMobile_StopSession');
 
+    getDiagnostics = _lib
+        .lookupFunction<
+          Int32 Function(Pointer<Void>, Pointer<Utf8>, Int32),
+          int Function(Pointer<Void>, Pointer<Utf8>, int)
+        >('OsmiumMobile_GetDiagnostics');
+
     attachAudioTransport = _lib
         .lookupFunction<
           Int32 Function(Pointer<Void>, Pointer<Void>),

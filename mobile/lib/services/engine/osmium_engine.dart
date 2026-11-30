@@ -345,6 +345,21 @@ class OsmiumEngine {
     }
   }
 
+  String diagnostics(Pointer<Void>? session) {
+    final b = _bindings;
+    if (b == null || session == null || session == nullptr) return '';
+    final buf = calloc<Uint8>(512);
+    try {
+      final n = b.getDiagnostics(session, buf.cast<Utf8>(), 512);
+      if (n <= 0) return '';
+      return buf.cast<Utf8>().toDartString();
+    } catch (_) {
+      return '';
+    } finally {
+      calloc.free(buf);
+    }
+  }
+
   void destroyTransport(Pointer<Void>? transport) {
     if (transport == null || transport == nullptr) return;
     _bindings?.destroyTransport(transport);
