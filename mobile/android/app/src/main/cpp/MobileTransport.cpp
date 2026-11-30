@@ -1,6 +1,6 @@
 #include "MobileTransport.h"
 
-#include <android/log.h>
+#include "MobilePlatform.h"
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -17,9 +17,9 @@
 #include <unistd.h>
 #include <unordered_map>
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OsmiumTransport", __VA_ARGS__)
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "OsmiumTransport", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OsmiumTransport", __VA_ARGS__)
+#define LOGI(...) OSMIUM_LOGI("OsmiumTransport", __VA_ARGS__)
+#define LOGW(...) OSMIUM_LOGW("OsmiumTransport", __VA_ARGS__)
+#define LOGE(...) OSMIUM_LOGE("OsmiumTransport", __VA_ARGS__)
 
 namespace osmium::mobile
 {

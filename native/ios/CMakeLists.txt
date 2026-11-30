@@ -51,8 +51,13 @@ set(OSMIUM_IOS_SOURCES
 
 add_library(osmium_mobile_engine STATIC ${OSMIUM_IOS_SOURCES})
 
-set_source_files_properties(${OSMIUM_IOS_SOURCES} PROPERTIES
-    COMPILE_FLAGS "-fobjc-arc")
+set(OSMIUM_IOS_OBJCXX_SOURCES
+    "${MOBILE_CPP}/OsmiumSurfaceIOS.mm"
+    "${MOBILE_CPP}/IOSVideoDecoder.mm"
+    "${MOBILE_CPP}/IOSAudioEngine.mm")
+set_source_files_properties(${OSMIUM_IOS_OBJCXX_SOURCES} PROPERTIES
+    COMPILE_FLAGS "-fobjc-arc"
+    LANGUAGE OBJCXX)
 
 target_include_directories(osmium_mobile_engine PRIVATE
     "${MOBILE_CPP}"

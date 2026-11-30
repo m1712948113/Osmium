@@ -1,6 +1,6 @@
 #include "MobileCrypto.h"
 
-#include <android/log.h>
+#include "MobilePlatform.h"
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecp.h>
@@ -18,7 +18,7 @@
 #include <mutex>
 #include <string>
 
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OsmiumCrypto", __VA_ARGS__)
+#define LOGE(...) OSMIUM_LOGE("OsmiumCrypto", __VA_ARGS__)
 
 namespace osmium::mobile
 {
