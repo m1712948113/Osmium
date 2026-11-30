@@ -232,6 +232,8 @@ namespace osmium::mobile
             return false;
         }
         VTSessionSetProperty(session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
+        OSMIUM_LOGI("OsmiumVideoDec", "VT session ready: codec=%u %ux%u", static_cast<unsigned>(codecId),
+                    static_cast<unsigned>(width), static_cast<unsigned>(height));
         m_Session = session;
         m_LastFormatCodec = codecId;
         m_LastFormatWidth = width;
@@ -249,6 +251,11 @@ namespace osmium::mobile
         std::lock_guard<std::mutex> lock(m_Mutex);
         if (!m_Target)
         {
+            static std::atomic<int> s_noTarget{0};
+            if (s_noTarget.fetch_add(1) < 8)
+            {
+                OSMIUM_LOGW("OsmiumVideoDec", "no render target: decoded call without surface");
+            }
             m_HasSurface.store(false, std::memory_order_release);
             return 0;
         }
@@ -263,6 +270,13 @@ namespace osmium::mobile
              m_LastFormatWidth != frame.width || m_LastFormatHeight != frame.height);
         if (needFormat && !EnsureFormatLocked(frame))
         {
+            static std::atomic<int> s_formatFailures{0};
+            if (s_formatFailures.fetch_add(1) < 8)
+            {
+                OSMIUM_LOGW("OsmiumVideoDec", "format build failed: codec=%u width=%u height=%u payload=%u bytes",
+                            static_cast<unsigned>(codec), static_cast<unsigned>(frame.width),
+                            static_cast<unsigned>(frame.height), static_cast<unsigned>(frame.payload.size()));
+            }
             m_WaitForKeyFrame.store(true, std::memory_order_relaxed);
             return 0;
         }

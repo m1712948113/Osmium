@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -381,6 +382,7 @@ namespace
                 if (isVideoData || isVideoParity)
                 {
                     ctx->lastVideoChunkMs.store(nowMs, std::memory_order_relaxed);
+                    ctx->diagChunks.fetch_add(1, std::memory_order_relaxed);
                     AssembledVideoFrame frame;
                     const bool assembled = isVideoData
                         ? ctx->reassembler.PushChunk(
@@ -398,6 +400,8 @@ namespace
                     if (assembled)
                     {
                         ctx->receivedFrames.fetch_add(1, std::memory_order_relaxed);
+                        ctx->diagFrames.fetch_add(1, std::memory_order_relaxed);
+                        if (frame.isKeyFrame) ctx->diagKeyFrames.fetch_add(1, std::memory_order_relaxed);
                         ctx->colorFlags.store(frame.colorFlags, std::memory_order_relaxed);
                         uint32_t queueDropped;
                         {
@@ -705,6 +709,26 @@ namespace
                     continue;
                 }
 
+                // Bring-up diagnostics: if video is flowing but nothing rendered in 8 s,
+                // surface the counters to the user instead of spinning forever.
+                if (!ctx->firstFrameRendered.load(std::memory_order_relaxed) &&
+                    ctx->sessionStartMs != 0 &&
+                    (nowMs - ctx->sessionStartMs) >= 8000ULL)
+                {
+                    char msg[256];
+                    std::snprintf(msg, sizeof(msg),
+                                  "\u9996\u5e27\u8d85\u65f6 chunks=%u frames=%u key=%u rendered=%u surface=%d waitingKey=%d",
+                                  static_cast<unsigned>(ctx->diagChunks.load(std::memory_order_relaxed)),
+                                  static_cast<unsigned>(ctx->diagFrames.load(std::memory_order_relaxed)),
+                                  static_cast<unsigned>(ctx->diagKeyFrames.load(std::memory_order_relaxed)),
+                                  static_cast<unsigned>(ctx->diagRendered.load(std::memory_order_relaxed)),
+                                  ctx->decoder.HasSurface() ? 1 : 0,
+                                  ctx->decoder.IsWaitingForKeyFrame() ? 1 : 0);
+                    LOGW("%s", msg);
+                    ctx->PushEvent(4, 0, reinterpret_cast<const uint8_t*>(msg), std::strlen(msg));
+                    ctx->stopFlag.store(true, std::memory_order_release);
+                    break;
+                }
                 if (!ctx->firstFrameRendered.load(std::memory_order_relaxed))
                 {
                     ctx->RequestIdr(140, false);
@@ -723,6 +747,7 @@ namespace
                 frame, decUs, queuedAfterPop > 0, &renderedCaptureUs);
             if (rendered != 0)
             {
+                ctx->diagRendered.fetch_add(rendered, std::memory_order_relaxed);
                 const bool resetBackoff = frame.isKeyFrame ||
                     (!gateWaiting && queuedAfterPop <= osmium::kVideoMaxOrderedBacklog);
                 onRendered(rendered, decUs, renderedCaptureUs > 0 ? renderedCaptureUs : frame.captureTimeUs, resetBackoff);
@@ -956,6 +981,7 @@ extern "C"
         auto* ctx = new MobileSessionContext();
         ctx->transport = static_cast<MobileTransport*>(transport);
         ctx->config = *cfg;
+        ctx->sessionStartMs = MobileTransport::NowMillis();
 
         SurfaceHandle win = AcquireSurface(surfaceHandleId);
         if (win)
