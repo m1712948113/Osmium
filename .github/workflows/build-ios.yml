@@ -110,6 +110,14 @@ jobs:
           /usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$P" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _osmium._tcp" "$P" 2>/dev/null || true
 
+      - name: Stage shared headers for the pod
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          cp android/app/src/main/cpp/MobilePlatform.h ios_engine/ios/Classes/
+          cp android/app/src/main/cpp/OsmiumFrameSink.h ios_engine/ios/Classes/
+          ls -1 ios_engine/ios/Classes/
+
       - name: Pod install + build
         working-directory: mobile
         run: |

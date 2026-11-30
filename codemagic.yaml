@@ -37,6 +37,8 @@ workflows:
         script: |
           set -e
           cd mobile
+          cp android/app/src/main/cpp/MobilePlatform.h ios_engine/ios/Classes/
+          cp android/app/src/main/cpp/OsmiumFrameSink.h ios_engine/ios/Classes/
           flutter create --platforms=ios --org com.osmium --project-name osmium_mobile .
           sed -i '' "s/^# platform :ios.*/platform :ios, '16.0'/" ios/Podfile || true
           sed -i '' "s/^platform :ios.*/platform :ios, '16.0'/" ios/Podfile || true
