@@ -14,9 +14,19 @@
 
 namespace osmium::mobile
 {
-    // iOS counterpart of AndroidAudioEngine: opus decode -> AVAudioEngine
-    // source node, and microphone -> opus encode. Keeps the same public
-    // surface as the Android class so OsmiumMobileApi.cpp stays shared.
+    struct IOSAudioDiag
+    {
+        uint32_t packets = 0;
+        uint32_t decoded = 0;
+        uint32_t scheduled = 0;
+        uint32_t decodeErrors = 0;
+        int32_t playState = 0;   // 0=idle 1=running 2=failed
+        int32_t lastError = 0;
+    };
+
+    // iOS counterpart of AndroidAudioEngine: opus -> AVAudioPlayerNode,
+    // microphone -> opus. Push model (no render callback) so a bad output
+    // format can never kill the process.
     class IOSAudioEngine
     {
     public:
@@ -45,6 +55,8 @@ namespace osmium::mobile
         void StopMicCapture();
         void StopAll();
 
+        IOSAudioDiag GetDiag() const;
+
     private:
         struct Slot
         {
@@ -57,15 +69,11 @@ namespace osmium::mobile
 
         void EnsureDecodeThreadLocked();
         void DecodeLoop();
-        bool DecodeOne(const Slot& slot, std::vector<float>& out);
-        void Conceal(std::vector<float>& out);
-        void PushPcm(const float* interleaved, uint32_t frames, uint8_t channels);
-        bool StartPlayback();
-        void StopPlayback();
-        bool StartMicTap(OpusEncoder* encoder);
-
-        static constexpr uint32_t kRingFrames = 32768;
-        static constexpr uint32_t kRingMask = kRingFrames - 1;
+        bool DecodeOne(const Slot& slot, std::vector<float>& out, uint8_t& outChannels);
+        void SchedulePcm(const float* interleaved, uint32_t frames, uint8_t channels);
+        bool StartPlaybackLocked();
+        void StopPlaybackLocked();
+        void FlushScheduledLocked();
 
         std::mutex m_Mutex;
         std::condition_variable m_Cv;
@@ -74,12 +82,8 @@ namespace osmium::mobile
         uint32_t m_ExpectedSeq = 0;
         bool m_Stop = false;
         bool m_Priming = true;
-        bool m_Playing = false;
-        bool m_PlaybackFailed = false; // AVAudioEngine refused the format; audio disabled // true once the ring holds >= kPrimeFrames
-        uint64_t m_FirstArrivalUs = 0;
         uint64_t m_LastArrivalUs = 0;
         double m_JitterUs = 8000.0;
-        int m_ConsecutivePlc = 0;
         uint32_t m_StatsExpected = 0;
         uint32_t m_StatsLost = 0;
         std::thread m_Thread;
@@ -89,23 +93,26 @@ namespace osmium::mobile
         std::atomic<uint16_t> m_TelemetryJitterMs{8};
         std::atomic<uint16_t> m_TelemetryBufferMs{0};
 
-        int64_t m_ClockOffsetUs = 0;
-        uint32_t m_ClockRttUs = 0;
-        bool m_HasClockOffset = false;
-
         OpusDecoder* m_Decoder = nullptr;
         uint16_t m_DecoderRate = 0;
         uint8_t m_DecoderChannels = 0;
 
-        std::vector<float> m_Ring;             // interleaved stereo
-        alignas(64) std::atomic<uint32_t> m_Write{0};
-        alignas(64) std::atomic<uint32_t> m_Read{0};
+        void* m_EngineHandle = nullptr;   // AVAudioEngine
+        void* m_PlayerHandle = nullptr;   // AVAudioPlayerNode
+        void* m_FormatHandle = nullptr;   // AVAudioFormat (48k stereo float)
+        bool m_PlaybackFailed = false;
+        std::atomic<uint32_t> m_ScheduledBuffers{0};
 
-        void* m_EngineHandle = nullptr;   // AVAudioEngine (retained)
-        void* m_SourceHandle = nullptr;   // AVAudioSourceNode (retained)
-        void* m_TapInstalled = nullptr;   // AVAudioNode the tap was installed on
         std::atomic<bool> m_MicEnabled{false};
         OpusEncoder* m_Encoder = nullptr;
         MicFrameCallback m_MicCb;
+        void* m_TapInstalled = nullptr;
+
+        std::atomic<uint32_t> m_DiagPackets{0};
+        std::atomic<uint32_t> m_DiagDecoded{0};
+        std::atomic<uint32_t> m_DiagScheduled{0};
+        std::atomic<uint32_t> m_DiagDecodeErrors{0};
+        std::atomic<int32_t> m_DiagPlayState{0};
+        std::atomic<int32_t> m_DiagLastError{0};
     };
 }

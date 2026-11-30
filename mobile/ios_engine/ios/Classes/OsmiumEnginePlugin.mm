@@ -1,5 +1,7 @@
 #import <Flutter/Flutter.h>
 #import <UIKit/UIKit.h>
+#import <GameController/GameController.h>
+#include <math.h>
 #import <CoreVideo/CoreVideo.h>
 
 #include "OsmiumEnginePlugin.h"
@@ -88,6 +90,7 @@
     OsmiumTexture* _texture;
     int64_t _surfaceHandle;
     FlutterEventSink _eventSink;
+    BOOL _gamepadConfigured;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar
@@ -101,6 +104,7 @@
     [registrar addMethodCallDelegate:instance channel:channel];
     [events setStreamHandler:instance];
     [registrar publish:instance];
+    [instance setupGameControllers];
 }
 
 - (void)emitSurfaceChanged:(int64_t)handle
@@ -153,6 +157,139 @@
     }
 }
 
+#pragma mark - Gamepad (GameController.framework)
+
+- (void)setupGameControllers
+{
+    if (_gamepadConfigured) return;
+    _gamepadConfigured = YES;
+    NSNotificationCenter* nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(controllerDidConnect:) name:GCControllerDidConnectNotification object:nil];
+    [nc addObserver:self selector:@selector(controllerDidDisconnect:) name:GCControllerDidDisconnectNotification object:nil];
+    for (GCController* controller in [GCController controllers])
+    {
+        [self configureController:controller];
+    }
+    [GCController startWirelessControllerDiscoveryWithCompletionHandler:nil];
+}
+
+- (void)controllerDidConnect:(NSNotification*)note
+{
+    if ([note.object isKindOfClass:[GCController class]]) [self configureController:(GCController*)note.object];
+}
+
+- (void)controllerDidDisconnect:(NSNotification*)note
+{
+    [self emitGamepadMask:0 lt:0 rt:0 lx:0 ly:0 rx:0 ry:0 connected:NO];
+}
+
+- (void)configureController:(GCController*)controller
+{
+    if (!controller) return;
+    controller.handlerQueue = dispatch_get_main_queue();
+    GCExtendedGamepad* pad = controller.extendedGamepad;
+    if (pad)
+    {
+        __weak OsmiumEnginePlugin* weakSelf = self;
+        pad.valueChangedHandler = ^(GCExtendedGamepad* _Nonnull gamepad, GCControllerElement* _Nonnull element) {
+            (void)element;
+            [weakSelf emitFromExtendedGamepad:gamepad];
+        };
+        [self emitFromExtendedGamepad:pad];
+        return;
+    }
+    GCMicroGamepad* micro = controller.microGamepad;
+    if (micro)
+    {
+        __weak OsmiumEnginePlugin* weakSelf = self;
+        micro.valueChangedHandler = ^(GCMicroGamepad* _Nonnull gamepad, GCControllerElement* _Nonnull element) {
+            (void)element;
+            int mask = 0;
+            if (gamepad.buttonA.isPressed) mask |= 0x1000;
+            if (gamepad.buttonX.isPressed) mask |= 0x4000;
+            if (gamepad.dpad.up.isPressed) mask |= 0x0001;
+            if (gamepad.dpad.down.isPressed) mask |= 0x0002;
+            if (gamepad.dpad.left.isPressed) mask |= 0x0004;
+            if (gamepad.dpad.right.isPressed) mask |= 0x0008;
+            [weakSelf emitGamepadMask:mask lt:0 rt:0 lx:0 ly:0 rx:0 ry:0 connected:YES];
+        };
+    }
+}
+
+- (void)emitFromExtendedGamepad:(GCExtendedGamepad*)pad
+{
+    int mask = 0;
+    if (pad.dpad.up.isPressed) mask |= 0x0001;
+    if (pad.dpad.down.isPressed) mask |= 0x0002;
+    if (pad.dpad.left.isPressed) mask |= 0x0004;
+    if (pad.dpad.right.isPressed) mask |= 0x0008;
+    if (pad.buttonMenu.isPressed) mask |= 0x0010;
+    if (pad.buttonOptions.isPressed) mask |= 0x0020;
+    if (pad.leftThumbstickButton.isPressed) mask |= 0x0040;
+    if (pad.rightThumbstickButton.isPressed) mask |= 0x0080;
+    if (pad.leftShoulder.isPressed) mask |= 0x0100;
+    if (pad.rightShoulder.isPressed) mask |= 0x0200;
+    if (pad.buttonA.isPressed) mask |= 0x1000;
+    if (pad.buttonB.isPressed) mask |= 0x2000;
+    if (pad.buttonX.isPressed) mask |= 0x4000;
+    if (pad.buttonY.isPressed) mask |= 0x8000;
+
+    const int lt = (int)lroundf(pad.leftTrigger.value * 255.0f);
+    const int rt = (int)lroundf(pad.rightTrigger.value * 255.0f);
+    const int lx = (int)lroundf(pad.leftThumbstick.xAxis.value * 32767.0f);
+    const int ly = (int)lroundf(-pad.leftThumbstick.yAxis.value * 32767.0f);
+    const int rx = (int)lroundf(pad.rightThumbstick.xAxis.value * 32767.0f);
+    const int ry = (int)lroundf(-pad.rightThumbstick.yAxis.value * 32767.0f);
+    [self emitGamepadMask:mask lt:lt rt:rt lx:lx ly:ly rx:rx ry:ry connected:YES];
+}
+
+- (void)emitGamepadMask:(int)mask lt:(int)lt rt:(int)rt lx:(int)lx ly:(int)ly rx:(int)rx ry:(int)ry connected:(BOOL)connected
+{
+    FlutterEventSink sink = _eventSink;
+    if (!sink) return;
+    sink(@{ @"kind": @"gamepad",
+            @"controllerIndex": @0,
+            @"connected": @(connected ? 1 : 0),
+            @"buttonsMask": @(mask),
+            @"leftTrigger": @(MAX(0, MIN(255, lt))),
+            @"rightTrigger": @(MAX(0, MIN(255, rt))),
+            @"leftThumbX": @(MAX(-32767, MIN(32767, lx))),
+            @"leftThumbY": @(MAX(-32767, MIN(32767, ly))),
+            @"rightThumbX": @(MAX(-32767, MIN(32767, rx))),
+            @"rightThumbY": @(MAX(-32767, MIN(32767, ry))) });
+}
+
+#pragma mark - Orientation
+
+- (void)applyOrientationLock:(NSInteger)mode
+{
+    if (@available(iOS 16.0, *))
+    {
+        UIWindowScene* scene = nil;
+        for (UIScene* candidate in [UIApplication sharedApplication].connectedScenes)
+        {
+            if ([candidate isKindOfClass:[UIWindowScene class]])
+            {
+                scene = (UIWindowScene*)candidate;
+                break;
+            }
+        }
+        if (!scene) return;
+        UIInterfaceOrientationMask mask = UIInterfaceOrientationMaskAll;
+        if (mode == 1) mask = UIInterfaceOrientationMaskPortrait;
+        else if (mode == 2) mask = UIInterfaceOrientationMaskLandscape;
+        UIWindowSceneGeometryPreferencesIOS* prefs =
+            [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:mask];
+        [scene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError* error) {
+            OSMIUM_LOGW("OsmiumPlugin", "orientation request failed: %s", error.localizedDescription.UTF8String);
+        }];
+        for (UIWindow* window in scene.windows)
+        {
+            [window.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+        }
+    }
+}
+
 - (void)handleMethodCall:(FlutterMethodCall*)call result:(FlutterResult)result
 {
     if ([@"createSurface" isEqualToString:call.method])
@@ -170,7 +307,10 @@
     if ([@"setImmersiveMode" isEqualToString:call.method]) { result(@YES); return; }
     if ([@"setOrientationLock" isEqualToString:call.method])
     {
-        // 0 = system, 1 = portrait, 2 = landscape; the app itself is portrait-only for now.
+        // 0 = follow system, 1 = portrait, 2 = landscape
+        NSDictionary* args = (NSDictionary*)call.arguments;
+        const NSInteger mode = [args[@"mode"] integerValue];
+        [self applyOrientationLock:mode];
         result(@YES);
         return;
     }
