@@ -186,6 +186,7 @@ namespace osmium::mobile
         if (!data || bytes == 0) return;
         std::lock_guard<std::mutex> lock(m_Mutex);
         if (m_PlaybackFailed) return;
+        EnsureDecodeThreadLocked(); // start playback + decode thread on first packet
         m_DiagPackets.fetch_add(1, std::memory_order_relaxed);
 
         const uint64_t nowUs = MobileTransport::NowMicros();
