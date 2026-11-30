@@ -93,6 +93,14 @@
     BOOL _gamepadConfigured;
     NSInteger _gamepadControllers;
     NSInteger _gamepadEvents;
+    NSTimer* _gamepadPoll;
+    int _lastMask;
+    int _lastLt;
+    int _lastRt;
+    int _lastLx;
+    int _lastLy;
+    int _lastRx;
+    int _lastRy;
 }
 
 + (void)registerWithRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar
@@ -173,6 +181,55 @@
         [self configureController:controller];
     }
     [GCController startWirelessControllerDiscoveryWithCompletionHandler:nil];
+    // Polling fallback: some controllers never deliver valueChangedHandler while the
+    // app is not the "active" controller host, so sample the state at 30 Hz as well.
+    __weak OsmiumEnginePlugin* weakSelf = self;
+    _gamepadPoll = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0)
+                                                    repeats:YES
+                                                      block:^(NSTimer* timer) {
+        (void)timer;
+        [weakSelf pollGamepads];
+    }];
+}
+
+- (void)pollGamepads
+{
+    NSArray<GCController*>* controllers = [GCController controllers];
+    _gamepadControllers = (NSInteger)controllers.count;
+    for (GCController* controller in controllers)
+    {
+        GCExtendedGamepad* pad = controller.extendedGamepad;
+        if (!pad) continue;
+        int mask = 0;
+        if (pad.dpad.up.isPressed) mask |= 0x0001;
+        if (pad.dpad.down.isPressed) mask |= 0x0002;
+        if (pad.dpad.left.isPressed) mask |= 0x0004;
+        if (pad.dpad.right.isPressed) mask |= 0x0008;
+        if (pad.buttonMenu.isPressed) mask |= 0x0010;
+        if (pad.buttonOptions.isPressed) mask |= 0x0020;
+        if (pad.leftThumbstickButton.isPressed) mask |= 0x0040;
+        if (pad.rightThumbstickButton.isPressed) mask |= 0x0080;
+        if (pad.leftShoulder.isPressed) mask |= 0x0100;
+        if (pad.rightShoulder.isPressed) mask |= 0x0200;
+        if (pad.buttonA.isPressed) mask |= 0x1000;
+        if (pad.buttonB.isPressed) mask |= 0x2000;
+        if (pad.buttonX.isPressed) mask |= 0x4000;
+        if (pad.buttonY.isPressed) mask |= 0x8000;
+        const int lt = (int)lroundf(pad.leftTrigger.value * 255.0f);
+        const int rt = (int)lroundf(pad.rightTrigger.value * 255.0f);
+        const int lx = (int)lroundf(pad.leftThumbstick.xAxis.value * 32767.0f);
+        const int ly = (int)lroundf(-pad.leftThumbstick.yAxis.value * 32767.0f);
+        const int rx = (int)lroundf(pad.rightThumbstick.xAxis.value * 32767.0f);
+        const int ry = (int)lroundf(-pad.rightThumbstick.yAxis.value * 32767.0f);
+        if (mask == _lastMask && lt == _lastLt && rt == _lastRt && lx == _lastLx &&
+            ly == _lastLy && rx == _lastRx && ry == _lastRy)
+        {
+            continue;
+        }
+        _lastMask = mask; _lastLt = lt; _lastRt = rt;
+        _lastLx = lx; _lastLy = ly; _lastRx = rx; _lastRy = ry;
+        [self emitGamepadMask:mask lt:lt rt:rt lx:lx ly:ly rx:rx ry:ry connected:YES];
+    }
 }
 
 - (void)controllerDidConnect:(NSNotification*)note

@@ -26,6 +26,8 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
   late final SessionSignals _signals;
   bool _panelOpen = false;
   String _diagText = '';
+  bool _diagVisible = true;
+  Timer? _diagHideTimer;
   Timer? _diagTimer;
   KeyboardOverlayMode _keyboardMode = KeyboardOverlayMode.none;
 
@@ -47,6 +49,9 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
     _signals = SessionSignals(_session);
 
     scheduleMicrotask(_startConnect);
+    _diagHideTimer = Timer(const Duration(seconds: 25), () {
+      if (mounted) setState(() => _diagVisible = false);
+    });
     _diagTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       if (!mounted) return;
       final engineText = _session.diagnosticsText;
@@ -103,6 +108,7 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
 
   @override
   void dispose() {
+    _diagHideTimer?.cancel();
     _diagTimer?.cancel();
     _signals.dispose();
     _session.dispose();
@@ -184,12 +190,13 @@ class _RemoteSessionPageState extends ConsumerState<RemoteSessionPage> {
           onDisconnect: _exitSession,
               onRetry: _startConnect,
             ),
-            if (_diagText.isNotEmpty)
+            if (_diagText.isNotEmpty && _diagVisible)
               Positioned(
                 left: 8,
                 bottom: 8,
                 right: 8,
-                child: IgnorePointer(
+                child: GestureDetector(
+                  onTap: () => setState(() => _diagVisible = false),
                   child: Text(
                     _diagText,
                     maxLines: 3,
