@@ -21,11 +21,12 @@
 - 虚拟键盘改由 SYSTEM 输入代理挂载，避免用户态进程没有权限操作 VHCI 驱动；输入代理日志写入 `C:\ProgramData\Osmium\ServiceProfile\logs\input-agent.log`。
 - 修复输入代理未初始化 Winsock 导致虚拟 USB 设备服务器启动失败的问题。
 - 修复 `OpenInputDesktop` 在 Winlogon 安全桌面先失败并提前返回、导致没有执行 `SetThreadDesktop` 的问题；锁屏键盘现在会正确切到安全桌面。
+- 新安装和从旧版本升级时默认开启“允许远程输入控制”（`HostAllowInputControl = true`），避免连接后只能观看、鼠标键盘全部无效。
 
 ## 其他改进
 
 - 降低锁屏 / 安全桌面状态下重复初始化 DXGI 造成的日志刷屏。
-- 安装包版本号更新为 1.1.3（修订构建 396d496）。
+- 安装包版本号更新为 1.1.3（修订构建 813ef5d）。
 
 ## 安装说明
 
