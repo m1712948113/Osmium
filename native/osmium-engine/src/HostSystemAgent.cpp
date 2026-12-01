@@ -46,6 +46,30 @@ namespace osmium
         std::mutex g_DisplayRectMutex;
         RECT g_DisplayRect{0, 0, 0, 0};
 
+        std::mutex g_AgentLogMutex;
+        void AgentLogCallback(const char* message)
+        {
+            std::lock_guard<std::mutex> lock(g_AgentLogMutex);
+            static std::ofstream log;
+            static bool initialized = false;
+            if (!initialized)
+            {
+                wchar_t programData[MAX_PATH]{};
+                DWORD len = GetEnvironmentVariableW(L"ProgramData", programData, MAX_PATH);
+                if (len > 0 && len < MAX_PATH)
+                {
+                    std::wstring dir = std::wstring(programData) + L"\\Osmium\\ServiceProfile\\logs";
+                    CreateDirectoryW((std::wstring(programData) + L"\\Osmium").c_str(), nullptr);
+                    CreateDirectoryW((std::wstring(programData) + L"\\Osmium\\ServiceProfile").c_str(), nullptr);
+                    CreateDirectoryW(dir.c_str(), nullptr);
+                    std::wstring path = dir + L"\\input-agent.log";
+                    log.open(path, std::ios::app);
+                }
+                initialized = true;
+            }
+            if (log) { log << message << "\n"; log.flush(); }
+        }
+
         // The SYSTEM input agent owns the virtual HID keyboard. A user-session process
         // cannot reliably issue the VHCI plugin IOCTL, but SYSTEM can, and the resulting
         // keyboard is visible to LogonUI on the secure desktop.

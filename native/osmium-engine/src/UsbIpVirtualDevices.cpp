@@ -1570,8 +1570,16 @@ namespace osmium
     bool UsbIpVirtualDevices::AttachBusId(const char* busId, bool lowLatency, int& outPort)
     {
         outPort = 0;
-        if (!EnsureDriverInstalled()) return false;
-        if (!StartServer()) return false;
+        if (!EnsureDriverInstalled())
+        {
+            OSM_LOG_WARN("USB/IP attach %s: driver is not available", busId);
+            return false;
+        }
+        if (!StartServer())
+        {
+            OSM_LOG_WARN("USB/IP attach %s: server failed to start", busId);
+            return false;
+        }
 
         HANDLE vhci = OpenVhciHandle();
         if (vhci == INVALID_HANDLE_VALUE) return false;
@@ -1593,6 +1601,8 @@ namespace osmium
             outPort = req.port;
             return true;
         }
+        OSM_LOG_WARN("USB/IP attach %s failed (ioctl=%d err=%lu port=%d)", busId, ok ? 1 : 0,
+                     GetLastError(), req.port);
         return false;
     }
 
@@ -1704,8 +1714,10 @@ namespace osmium
         int port = 0;
         if (!AttachBusId("1-4", true, port))
         {
+            OSM_LOG_WARN("Virtual HID keyboard attach failed");
             return false;
         }
+        OSM_LOG_INFO("Virtual HID keyboard attached on port %d", port);
         m_KeyboardPort = port;
         m_KeyboardActive.store(true);
         return true;
