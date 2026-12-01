@@ -106,6 +106,14 @@ public sealed class SettingsService
                 Settings.SettingsSchemaVersion = 2;
             }
 
+            if (Settings.SettingsSchemaVersion < 3)
+            {
+                // New installs and upgrades default to allowing remote input control.
+                // Once migrated, a later explicit user choice is preserved.
+                Settings.HostAllowInputControl = true;
+                Settings.SettingsSchemaVersion = 3;
+            }
+
             DeviceIdentity? loadedIdentity = TryLoadEncryptedIdentity(_identityPath, _isServiceHostMode);
             if (loadedIdentity == null && File.Exists(_legacyIdentityPath))
             {
