@@ -414,7 +414,8 @@ namespace osmium
         bool GetCurrentInputDesktopName(std::wstring& outName)
         {
             outName.clear();
-            HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+            HDESK hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, DESKTOP_READOBJECTS);
+            if (!hDesk) hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
             if (!hDesk) return false;
             wchar_t name[128]{};
             DWORD needed = 0;
@@ -464,7 +465,13 @@ namespace osmium
             return true;
         }
 
-        HDESK hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+        // Match Sunshine's desktop-sync path: DF_ALLOWOTHERACCOUNTHOOK + GENERIC_ALL is
+        // required to open the Winlogon input desktop and inject keyboard/mouse input there.
+        HDESK hDesk = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, GENERIC_ALL);
+        if (!hDesk)
+        {
+            hDesk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+        }
         if (!hDesk)
         {
             hDesk = OpenInputDesktop(0, FALSE,
