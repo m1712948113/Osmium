@@ -57,15 +57,16 @@ namespace osmium
             {
                 wchar_t programData[MAX_PATH]{};
                 DWORD len = GetEnvironmentVariableW(L"ProgramData", programData, MAX_PATH);
-                if (len > 0 && len < MAX_PATH)
-                {
-                    std::wstring dir = std::wstring(programData) + L"\\Osmium\\ServiceProfile\\logs";
-                    CreateDirectoryW((std::wstring(programData) + L"\\Osmium").c_str(), nullptr);
-                    CreateDirectoryW((std::wstring(programData) + L"\\Osmium\\ServiceProfile").c_str(), nullptr);
-                    CreateDirectoryW(dir.c_str(), nullptr);
-                    std::wstring path = dir + L"\\input-agent.log";
-                    log.open(path, std::ios::app);
-                }
+                std::wstring dir = (len > 0 && len < MAX_PATH)
+                    ? (std::wstring(programData) + L"\\Osmium\\ServiceProfile\\logs")
+                    : L"C:\\ProgramData\\Osmium\\ServiceProfile\\logs";
+                std::wstring base = dir.substr(0, dir.find_last_of(L"\\"));
+                base = base.substr(0, base.find_last_of(L"\\"));
+                CreateDirectoryW(base.c_str(), nullptr);
+                CreateDirectoryW((base + L"\\ServiceProfile").c_str(), nullptr);
+                CreateDirectoryW(dir.c_str(), nullptr);
+                std::wstring path = dir + L"\\input-agent.log";
+                log.open(path, std::ios::app);
                 initialized = true;
             }
             if (log) { log << message << "\n"; log.flush(); }

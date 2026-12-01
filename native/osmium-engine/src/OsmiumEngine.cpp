@@ -4053,6 +4053,17 @@ OSMIUM_API int32_t Osmium_RunInputAgent(void)
     return HostSystemAgent::RunInputAgentMain();
 }
 
+OSMIUM_API int32_t Osmium_TestVirtualKeyboard(void)
+{
+    UsbIpVirtualDevices devices;
+    if (!devices.SetVirtualKeyboardEnabled(true))
+    {
+        return 1;
+    }
+    Sleep(30000);
+    return 0;
+}
+
 OSMIUM_API int32_t Osmium_InstallSystemService(void)
 {
     return HostSystemAgent::InstallSystemService() ? 1 : 0;

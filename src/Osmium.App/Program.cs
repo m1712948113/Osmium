@@ -223,6 +223,12 @@ public static class Program
                 return true;
             }
 
+            if (string.Equals(args[i], "--test-vkbd", StringComparison.OrdinalIgnoreCase))
+            {
+                exitCode = NativeMethods.Osmium_TestVirtualKeyboard();
+                return true;
+            }
+
             if (string.Equals(args[i], "--input-agent", StringComparison.OrdinalIgnoreCase))
             {
                 exitCode = NativeMethods.Osmium_RunInputAgent();
