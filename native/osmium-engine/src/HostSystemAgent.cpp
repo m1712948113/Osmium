@@ -1930,6 +1930,10 @@ namespace osmium
     int HostSystemAgent::RunInputAgentMain()
     {
         SetPerMonitorV2DpiAwareness();
+        Logger::SetCallback(AgentLogCallback);
+
+        WSADATA wsaData{};
+        const bool winsockReady = WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
 
         DWORD mySid = 0;
         if (!ProcessIdToSessionId(GetCurrentProcessId(), &mySid))
@@ -2050,6 +2054,7 @@ namespace osmium
 
         g_InputAgentVirtualUsb.reset();
 
+        if (winsockReady) WSACleanup();
         if (pPipeSd) LocalFree(pPipeSd);
         CloseHandle(stopEvent);
         return 0;

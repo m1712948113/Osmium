@@ -4055,12 +4055,18 @@ OSMIUM_API int32_t Osmium_RunInputAgent(void)
 
 OSMIUM_API int32_t Osmium_TestVirtualKeyboard(void)
 {
+    WSADATA wsaData{};
+    const bool winsockReady = WSAStartup(MAKEWORD(2, 2), &wsaData) == 0;
+    if (!winsockReady) return 10;
     UsbIpVirtualDevices devices;
     if (!devices.SetVirtualKeyboardEnabled(true))
     {
-        return 1;
+        WSACleanup();
+        return 11;
     }
     Sleep(30000);
+    devices.SetVirtualKeyboardEnabled(false);
+    WSACleanup();
     return 0;
 }
 
