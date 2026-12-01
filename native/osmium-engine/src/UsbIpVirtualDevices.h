@@ -23,6 +23,12 @@ namespace osmium
         int8_t hwheel = 0;
     };
 
+    struct VirtualKeyboardReport
+    {
+        uint8_t modifiers = 0;
+        uint8_t keys[6] = {0, 0, 0, 0, 0, 0};
+    };
+
     class UsbIpVirtualDevices
     {
     public:
@@ -46,6 +52,11 @@ namespace osmium
         void PushMouseButton(uint8_t buttonMaskBit, bool isDown);
         void PushMouseWheel(int8_t wheel, int8_t hwheel);
 
+        bool SetVirtualKeyboardEnabled(bool enabled);
+        bool IsVirtualKeyboardActive() const { return m_KeyboardActive.load(); }
+        bool HasActiveKeyboardConsumer() const { return m_KeyboardActive.load() && m_KeyboardHidReady.load(); }
+        void PushKeyboardReport(const VirtualKeyboardReport& report);
+
         bool SetVirtualMicEnabled(bool enabled);
         bool IsVirtualMicActive() const { return m_MicActive.load(); }
         void PushMicPcm48kStereo(const int16_t* samples, size_t frameCount);
@@ -59,6 +70,7 @@ namespace osmium
         struct PendingMouseSubmit;
         class VirtualDeviceBase;
         class HidMouseDevice;
+        class HidKeyboardDevice;
         class Uac1AudioBase;
         class UacMicDevice;
         class UacSpeakerDevice;
@@ -85,15 +97,19 @@ namespace osmium
 
         std::mutex m_DeviceMutex;
         HidMouseDevice* m_MouseDev = nullptr;
+        HidKeyboardDevice* m_KeyboardDev = nullptr;
         UacMicDevice* m_MicDev = nullptr;
         UacSpeakerDevice* m_SpeakerDev = nullptr;
 
         int m_MousePort = 0;
+        int m_KeyboardPort = 0;
         int m_MicPort = 0;
         int m_SpeakerPort = 0;
 
         std::atomic<bool> m_MouseActive{false};
         std::atomic<bool> m_MouseHidReady{false};
+        std::atomic<bool> m_KeyboardActive{false};
+        std::atomic<bool> m_KeyboardHidReady{false};
         std::atomic<bool> m_MicActive{false};
         std::atomic<bool> m_SpeakerActive{false};
         std::atomic<uint8_t> m_MouseButtons{0};

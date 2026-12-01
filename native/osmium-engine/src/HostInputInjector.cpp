@@ -341,6 +341,11 @@ namespace osmium
 
     HeldInputRoute HostInputInjector::RouteKey(const proto::InputKeyPayload& pkt, HeldInputRoute forced)
     {
+        if (forced == HeldInputRoute::VirtualHid)
+        {
+            RebuildVirtualKeyboardReport();
+            return HeldInputRoute::VirtualHid;
+        }
         if (forced != HeldInputRoute::Local && m_AllowAgentForwarding &&
             TryForwardPacketToAgent(reinterpret_cast<const uint8_t*>(&pkt), sizeof(pkt)))
         {
@@ -377,6 +382,114 @@ namespace osmium
         RouteMouseButton(pkt, held);
     }
 
+    uint8_t HostInputInjector::VkToHidModifier(uint16_t vk)
+    {
+        switch (vk)
+        {
+        case VK_LCONTROL: return 0x01;
+        case VK_LSHIFT: return 0x02;
+        case VK_LMENU: return 0x04;
+        case VK_LWIN: return 0x08;
+        case VK_RCONTROL: return 0x10;
+        case VK_RSHIFT: return 0x20;
+        case VK_RMENU: return 0x40;
+        case VK_RWIN: return 0x80;
+        // Generic modifier VKs used by some clients.
+        case VK_CONTROL: return 0x01;
+        case VK_SHIFT: return 0x02;
+        case VK_MENU: return 0x04;
+        default: return 0;
+        }
+    }
+
+    uint8_t HostInputInjector::VkToHidUsage(uint16_t vk)
+    {
+        if (vk >= 'A' && vk <= 'Z') return static_cast<uint8_t>(0x04 + (vk - 'A'));
+        if (vk >= '1' && vk <= '9') return static_cast<uint8_t>(0x1E + (vk - '1'));
+        if (vk == '0') return 0x27;
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return static_cast<uint8_t>(0x62 - (vk - VK_NUMPAD0));
+        if (vk >= VK_F1 && vk <= VK_F12) return static_cast<uint8_t>(0x3A + (vk - VK_F1));
+        switch (vk)
+        {
+        case VK_RETURN: return 0x28;
+        case VK_ESCAPE: return 0x29;
+        case VK_BACK: return 0x2A;
+        case VK_TAB: return 0x2B;
+        case VK_SPACE: return 0x2C;
+        case VK_OEM_MINUS: return 0x2D;
+        case VK_OEM_PLUS: return 0x2E;
+        case VK_OEM_4: return 0x2F;
+        case VK_OEM_6: return 0x30;
+        case VK_OEM_5: return 0x31;
+        case VK_OEM_1: return 0x33;
+        case VK_OEM_7: return 0x34;
+        case VK_OEM_3: return 0x35;
+        case VK_OEM_COMMA: return 0x36;
+        case VK_OEM_PERIOD: return 0x37;
+        case VK_OEM_2: return 0x38;
+        case VK_CAPITAL: return 0x39;
+        case VK_SNAPSHOT: return 0x46;
+        case VK_SCROLL: return 0x47;
+        case VK_PAUSE: return 0x48;
+        case VK_INSERT: return 0x49;
+        case VK_HOME: return 0x4A;
+        case VK_PRIOR: return 0x4B;
+        case VK_DELETE: return 0x4C;
+        case VK_END: return 0x4D;
+        case VK_NEXT: return 0x4E;
+        case VK_RIGHT: return 0x4F;
+        case VK_LEFT: return 0x50;
+        case VK_DOWN: return 0x51;
+        case VK_UP: return 0x52;
+        case VK_NUMLOCK: return 0x53;
+        case VK_DIVIDE: return 0x54;
+        case VK_MULTIPLY: return 0x55;
+        case VK_SUBTRACT: return 0x56;
+        case VK_ADD: return 0x57;
+        case VK_DECIMAL: return 0x63;
+        default: return 0;
+        }
+    }
+
+    void HostInputInjector::RebuildVirtualKeyboardReport()
+    {
+        if (!m_VirtualDevices) return;
+        VirtualKeyboardReport report{};
+        {
+            std::lock_guard<std::mutex> lock(m_HeldMutex);
+            int slot = 0;
+            for (int vk = 0; vk < 256; ++vk)
+            {
+                if (m_HeldKeys[vk].route != HeldInputRoute::VirtualHid) continue;
+                const uint8_t modifier = VkToHidModifier(static_cast<uint16_t>(vk));
+                if (modifier != 0)
+                {
+                    report.modifiers = static_cast<uint8_t>(report.modifiers | modifier);
+                    continue;
+                }
+                const uint8_t usage = VkToHidUsage(static_cast<uint16_t>(vk));
+                if (usage != 0 && slot < 6) report.keys[slot++] = usage;
+            }
+        }
+        m_VirtualDevices->PushKeyboardReport(report);
+    }
+
+    bool HostInputInjector::TryVirtualKey(const proto::InputKeyPayload& pkt)
+    {
+        if (!m_VirtualDevices || !m_VirtualDevices->HasActiveKeyboardConsumer()) return false;
+        if (pkt.vkCode >= 256) return false;
+        const uint8_t modifier = VkToHidModifier(pkt.vkCode);
+        const uint8_t usage = VkToHidUsage(pkt.vkCode);
+        if (modifier == 0 && usage == 0) return false;
+        if (!pkt.isDown) return false;
+        {
+            std::lock_guard<std::mutex> lock(m_HeldMutex);
+            m_HeldKeys[pkt.vkCode] = {HeldInputRoute::VirtualHid, pkt.isExtended, pkt.scanCode};
+        }
+        RebuildVirtualKeyboardReport();
+        return true;
+    }
+
     void HostInputInjector::InjectKey(const proto::InputKeyPayload& pkt)
     {
         if (pkt.vkCode >= 256)
@@ -386,16 +499,25 @@ namespace osmium
         }
         if (pkt.isDown)
         {
+            if (TryVirtualKey(pkt)) return;
             const HeldInputRoute route = RouteKey(pkt, HeldInputRoute::None);
             std::lock_guard<std::mutex> lock(m_HeldMutex);
             m_HeldKeys[pkt.vkCode] = {route, pkt.isExtended, pkt.scanCode};
             return;
         }
+
         HeldInputRoute held = HeldInputRoute::None;
+        bool virtualHeld = false;
         {
             std::lock_guard<std::mutex> lock(m_HeldMutex);
             held = m_HeldKeys[pkt.vkCode].route;
+            virtualHeld = (held == HeldInputRoute::VirtualHid);
             m_HeldKeys[pkt.vkCode] = {};
+        }
+        if (virtualHeld)
+        {
+            RebuildVirtualKeyboardReport();
+            return;
         }
         if (held == HeldInputRoute::None) return;
         RouteKey(pkt, held);

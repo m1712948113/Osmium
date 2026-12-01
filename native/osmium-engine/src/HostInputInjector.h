@@ -55,6 +55,10 @@ namespace osmium
         bool TryForwardReleaseAllToAgent();
 
         void InjectKey(const proto::InputKeyPayload& pkt);
+        bool TryVirtualKey(const proto::InputKeyPayload& pkt);
+        void RebuildVirtualKeyboardReport();
+        static uint8_t VkToHidModifier(uint16_t vk);
+        static uint8_t VkToHidUsage(uint16_t vk);
         void InjectMouseButton(const proto::InputMouseButtonPayload& pkt);
         HeldInputRoute RouteKey(const proto::InputKeyPayload& pkt, HeldInputRoute forced);
         HeldInputRoute RouteMouseButton(const proto::InputMouseButtonPayload& pkt, HeldInputRoute forced);

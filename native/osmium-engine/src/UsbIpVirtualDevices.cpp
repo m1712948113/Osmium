@@ -675,6 +675,303 @@ namespace osmium
         std::deque<VirtualMouseReport> m_Reports;
     };
 
+    class UsbIpVirtualDevices::HidKeyboardDevice final : public VirtualDeviceBase
+    {
+    public:
+        HidKeyboardDevice()
+        {
+            m_HidReportDesc = {
+                0x05, 0x01,
+                0x09, 0x06,
+                0xA1, 0x01,
+                0x05, 0x07,
+                0x19, 0xE0,
+                0x29, 0xE7,
+                0x15, 0x00,
+                0x25, 0x01,
+                0x75, 0x01,
+                0x95, 0x08,
+                0x81, 0x02,
+                0x95, 0x01,
+                0x75, 0x08,
+                0x81, 0x03,
+                0x95, 0x06,
+                0x75, 0x08,
+                0x15, 0x00,
+                0x25, 0x65,
+                0x05, 0x07,
+                0x19, 0x00,
+                0x29, 0x65,
+                0x81, 0x00,
+                0xC0
+            };
+
+            const uint16_t hidLen = static_cast<uint16_t>(m_HidReportDesc.size());
+            m_DeviceDesc = {
+                18, 0x01, 0x00, 0x02,
+                0x00, 0x00, 0x00, 64,
+                0xED, 0xFE, 0x02, 0x10,
+                0x00, 0x01, 1, 2, 3, 1
+            };
+
+            m_ConfigDesc = {
+                9, 0x02, 34, 0, 1, 1, 0, 0xA0, 50,
+                9, 0x04, 0, 0, 1, 0x03, 0x01, 0x01, 0,
+                9, 0x21, 0x11, 0x01, 0x00, 1, 0x22,
+                static_cast<uint8_t>(hidLen & 0xFF), static_cast<uint8_t>((hidLen >> 8) & 0xFF),
+                7, 0x05, 0x81, 0x03, 8, 0, 10
+            };
+
+            m_Str0 = {4, 0x03, 0x09, 0x04};
+            m_Str1 = MakeUsbStringDesc(u"Osmium Virtual Hardware");
+            m_Str2 = MakeUsbStringDesc(u"Osmium Virtual HID Keyboard");
+            m_Str3 = MakeUsbStringDesc(u"OSMKEYBOARD01");
+        }
+
+        const char* BusId() const override { return "1-4"; }
+        uint32_t DevNum() const override { return 4; }
+        uint32_t Speed() const override { return kUsbSpeedFull; }
+        uint16_t Vid() const override { return 0xFEED; }
+        uint16_t Pid() const override { return 0x1002; }
+        uint8_t NumInterfaces() const override { return 1; }
+
+        UsbipInterfaceWire GetInterfaceSummary(uint8_t) const override
+        {
+            return {0x03, 0x01, 0x01, 0};
+        }
+
+        void EnqueueReport(const VirtualKeyboardReport& rpt)
+        {
+            std::lock_guard<std::mutex> lock(m_QueueMutex);
+            if (m_Reports.size() > 128) m_Reports.pop_front();
+            m_Reports.push_back(rpt);
+            m_QueueCv.notify_all();
+        }
+
+        void SetReadyFlag(std::atomic<bool>* flag) { m_ReadyFlag = flag; }
+
+        void ServeConnection(SOCKET sock, std::atomic<bool>& serverStop) override
+        {
+            if (m_ReadyFlag) m_ReadyFlag->store(false);
+            std::mutex writeMutex;
+            std::atomic<bool> connStop{false};
+            std::mutex pendingMutex;
+            std::deque<UsbipHeaderWire> pendingIntIn;
+
+            auto sendReply = [&](const UsbipHeaderWire& req, int32_t status, const uint8_t* payload,
+                                 uint32_t payloadLen) -> bool
+            {
+                UsbipHeaderWire rep{};
+                rep.command = Swap32(kRetSubmit);
+                rep.seqnum = Swap32(req.seqnum);
+                rep.devid = Swap32(req.devid);
+                rep.direction = Swap32(req.direction);
+                rep.ep = Swap32(req.ep);
+                rep.ret_submit.status = Swap32(static_cast<uint32_t>(status));
+                rep.ret_submit.actual_length = Swap32(payloadLen);
+                rep.ret_submit.start_frame = Swap32(0);
+                rep.ret_submit.number_of_packets = Swap32(0xFFFFFFFFU);
+                rep.ret_submit.error_count = Swap32(0);
+
+                std::lock_guard<std::mutex> wl(writeMutex);
+                if (!SendExact(sock, &rep, sizeof(rep))) return false;
+                if (payloadLen > 0 && payload && !SendExact(sock, payload, payloadLen)) return false;
+                return true;
+            };
+
+            std::thread intWorker([&]()
+            {
+                while (!serverStop.load() && !connStop.load())
+                {
+                    VirtualKeyboardReport rpt{};
+                    UsbipHeaderWire req{};
+                    bool haveBoth = false;
+                    {
+                        std::unique_lock<std::mutex> ql(m_QueueMutex);
+                        m_QueueCv.wait_for(ql, std::chrono::milliseconds(20), [&]()
+                        {
+                            std::lock_guard<std::mutex> pl(pendingMutex);
+                            return serverStop.load() || connStop.load() ||
+                                (!m_Reports.empty() && !pendingIntIn.empty());
+                        });
+                        if (serverStop.load() || connStop.load()) break;
+                        std::lock_guard<std::mutex> pl(pendingMutex);
+                        if (!m_Reports.empty() && !pendingIntIn.empty())
+                        {
+                            rpt = m_Reports.front();
+                            m_Reports.pop_front();
+                            req = pendingIntIn.front();
+                            pendingIntIn.pop_front();
+                            haveBoth = true;
+                        }
+                    }
+                    if (haveBoth)
+                    {
+                        uint8_t wireRpt[8]{};
+                        wireRpt[0] = rpt.modifiers;
+                        memcpy(wireRpt + 2, rpt.keys, 6);
+                        uint32_t len = std::min<uint32_t>(
+                            sizeof(wireRpt), static_cast<uint32_t>(std::max(0, req.cmd_submit.transfer_buffer_length)));
+                        if (!sendReply(req, 0, wireRpt, len))
+                        {
+                            connStop.store(true);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            while (!serverStop.load() && !connStop.load())
+            {
+                UsbipHeaderWire hdr{};
+                if (!RecvExact(sock, &hdr, sizeof(hdr))) break;
+
+                hdr.command = Swap32(hdr.command);
+                hdr.seqnum = Swap32(hdr.seqnum);
+                hdr.devid = Swap32(hdr.devid);
+                hdr.direction = Swap32(hdr.direction);
+                hdr.ep = Swap32(hdr.ep);
+
+                if (hdr.command == kCmdSubmit)
+                {
+                    hdr.cmd_submit.transfer_flags = Swap32(hdr.cmd_submit.transfer_flags);
+                    hdr.cmd_submit.transfer_buffer_length = static_cast<int32_t>(Swap32(
+                        static_cast<uint32_t>(hdr.cmd_submit.transfer_buffer_length)));
+                    hdr.cmd_submit.start_frame = static_cast<int32_t>(Swap32(
+                        static_cast<uint32_t>(hdr.cmd_submit.start_frame)));
+                    hdr.cmd_submit.number_of_packets = static_cast<int32_t>(Swap32(
+                        static_cast<uint32_t>(hdr.cmd_submit.number_of_packets)));
+                    hdr.cmd_submit.interval = static_cast<int32_t>(Swap32(
+                        static_cast<uint32_t>(hdr.cmd_submit.interval)));
+
+                    std::vector<uint8_t> outPayload;
+                    if (hdr.direction == kDirOut && hdr.cmd_submit.transfer_buffer_length > 0)
+                    {
+                        outPayload.resize(static_cast<size_t>(hdr.cmd_submit.transfer_buffer_length));
+                        if (!RecvExact(sock, outPayload.data(), outPayload.size())) break;
+                    }
+
+                    if (hdr.ep == 0)
+                    {
+                        const uint8_t reqType = hdr.cmd_submit.setup[0];
+                        const uint8_t req = hdr.cmd_submit.setup[1];
+                        const uint16_t wValue = static_cast<uint16_t>(hdr.cmd_submit.setup[2] |
+                            (hdr.cmd_submit.setup[3] << 8));
+                        const uint16_t wLength = static_cast<uint16_t>(hdr.cmd_submit.setup[6] |
+                            (hdr.cmd_submit.setup[7] << 8));
+
+                        std::vector<uint8_t> resp;
+                        int32_t status = 0;
+
+                        if ((reqType & 0x60) == 0x00 && req == 0x06)
+                        {
+                            uint8_t descType = static_cast<uint8_t>(wValue >> 8);
+                            uint8_t descIdx = static_cast<uint8_t>(wValue & 0xFF);
+                            if (descType == 0x01) resp = m_DeviceDesc;
+                            else if (descType == 0x02) resp = m_ConfigDesc;
+                            else if (descType == 0x03)
+                            {
+                                if (descIdx == 0) resp = m_Str0;
+                                else if (descIdx == 1) resp = m_Str1;
+                                else if (descIdx == 2) resp = m_Str2;
+                                else if (descIdx == 3) resp = m_Str3;
+                                else status = -32;
+                            }
+                            else if (descType == 0x22) resp = m_HidReportDesc;
+                            else if (descType == 0x21 && m_ConfigDesc.size() >= 27)
+                            {
+                                resp.assign(m_ConfigDesc.begin() + 18, m_ConfigDesc.begin() + 27);
+                            }
+                            else
+                            {
+                                status = -32;
+                            }
+                        }
+                        else if (reqType == 0x80 && req == 0x08)
+                        {
+                            resp = {1};
+                        }
+                        else if (reqType == 0x80 && req == 0x00)
+                        {
+                            resp = {0, 0};
+                        }
+                        else if (reqType == 0x81 && req == 0x0A)
+                        {
+                            resp = {0};
+                        }
+                        else if (reqType == 0xA1 && req == 0x01)
+                        {
+                            resp.assign(8, 0);
+                        }
+
+                        if (resp.size() > wLength) resp.resize(wLength);
+                        if (hdr.direction == kDirOut)
+                        {
+                            sendReply(hdr, status, nullptr, static_cast<uint32_t>(outPayload.size()));
+                        }
+                        else
+                        {
+                            sendReply(hdr, status, resp.empty() ? nullptr : resp.data(),
+                                      static_cast<uint32_t>(resp.size()));
+                        }
+                    }
+                    else if (hdr.ep == 1 && hdr.direction == kDirIn)
+                    {
+                        if (m_ReadyFlag) m_ReadyFlag->store(true);
+                        {
+                            std::lock_guard<std::mutex> pl(pendingMutex);
+                            pendingIntIn.push_back(hdr);
+                        }
+                        m_QueueCv.notify_all();
+                    }
+                    else
+                    {
+                        sendReply(hdr, -32, nullptr, 0);
+                    }
+                }
+                else if (hdr.command == kCmdUnlink)
+                {
+                    uint32_t targetSeq = Swap32(hdr.cmd_unlink.unlink_seqnum);
+                    bool found = false;
+                    {
+                        std::lock_guard<std::mutex> pl(pendingMutex);
+                        for (auto it = pendingIntIn.begin(); it != pendingIntIn.end(); ++it)
+                        {
+                            if (it->seqnum == targetSeq)
+                            {
+                                pendingIntIn.erase(it);
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    UsbipHeaderWire rep{};
+                    rep.command = Swap32(kRetUnlink);
+                    rep.seqnum = Swap32(hdr.seqnum);
+                    rep.ret_unlink.status = Swap32(static_cast<uint32_t>(found ? -104 : 0));
+                    std::lock_guard<std::mutex> wl(writeMutex);
+                    if (!SendExact(sock, &rep, sizeof(rep))) break;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (m_ReadyFlag) m_ReadyFlag->store(false);
+            connStop.store(true);
+            m_QueueCv.notify_all();
+            if (intWorker.joinable()) intWorker.join();
+        }
+
+    private:
+        std::vector<uint8_t> m_DeviceDesc, m_ConfigDesc, m_HidReportDesc, m_Str0, m_Str1, m_Str2, m_Str3;
+        std::atomic<bool>* m_ReadyFlag = nullptr;
+        std::mutex m_QueueMutex;
+        std::condition_variable m_QueueCv;
+        std::deque<VirtualKeyboardReport> m_Reports;
+    };
+
     class UsbIpVirtualDevices::Uac1AudioBase : public UsbIpVirtualDevices::VirtualDeviceBase
     {
     public:
@@ -1109,6 +1406,7 @@ namespace osmium
         {
             std::lock_guard<std::mutex> dl(m_DeviceMutex);
             if (!m_MouseDev) m_MouseDev = new HidMouseDevice();
+            if (!m_KeyboardDev) m_KeyboardDev = new HidKeyboardDevice();
             if (!m_MicDev) m_MicDev = new UacMicDevice();
             if (!m_SpeakerDev) m_SpeakerDev = new UacSpeakerDevice();
         }
@@ -1141,6 +1439,7 @@ namespace osmium
     void UsbIpVirtualDevices::StopAll()
     {
         SetVirtualMouseEnabled(false);
+        SetVirtualKeyboardEnabled(false);
         SetVirtualMicEnabled(false);
         SetVirtualSpeakerEnabled(false);
         RestoreDefaultPlaybackDevice();
@@ -1166,6 +1465,8 @@ namespace osmium
         std::lock_guard<std::mutex> dl(m_DeviceMutex);
         delete m_MouseDev;
         m_MouseDev = nullptr;
+        delete m_KeyboardDev;
+        m_KeyboardDev = nullptr;
         delete m_MicDev;
         m_MicDev = nullptr;
         delete m_SpeakerDev;
@@ -1207,7 +1508,7 @@ namespace osmium
                 if (!RecvExact(clientSock, &reserved, 4)) break;
 
                 std::lock_guard<std::mutex> dl(m_DeviceMutex);
-                VirtualDeviceBase* devs[] = {m_MouseDev, m_MicDev, m_SpeakerDev};
+                VirtualDeviceBase* devs[] = {m_MouseDev, m_KeyboardDev, m_MicDev, m_SpeakerDev};
                 std::vector<VirtualDeviceBase*> active;
                 for (auto* d : devs) if (d) active.push_back(d);
 
@@ -1237,6 +1538,7 @@ namespace osmium
                 {
                     std::lock_guard<std::mutex> dl(m_DeviceMutex);
                     if (m_MouseDev && strcmp(busId, m_MouseDev->BusId()) == 0) chosen = m_MouseDev;
+                    else if (m_KeyboardDev && strcmp(busId, m_KeyboardDev->BusId()) == 0) chosen = m_KeyboardDev;
                     else if (m_MicDev && strcmp(busId, m_MicDev->BusId()) == 0) chosen = m_MicDev;
                     else if (m_SpeakerDev && strcmp(busId, m_SpeakerDev->BusId()) == 0) chosen = m_SpeakerDev;
                 }
@@ -1313,6 +1615,7 @@ namespace osmium
     void UsbIpVirtualDevices::DetachAllOsmiumPorts()
     {
         DetachPort(m_MousePort);
+        DetachPort(m_KeyboardPort);
         DetachPort(m_MicPort);
         DetachPort(m_SpeakerPort);
     }
@@ -1378,6 +1681,40 @@ namespace osmium
         rpt.wheel = wheel;
         rpt.hwheel = hwheel;
         m_MouseDev->EnqueueReport(rpt);
+    }
+
+    bool UsbIpVirtualDevices::SetVirtualKeyboardEnabled(bool enabled)
+    {
+        if (enabled == m_KeyboardActive.load()) return true;
+        if (!enabled)
+        {
+            m_KeyboardHidReady.store(false);
+            if (m_KeyboardDev)
+            {
+                VirtualKeyboardReport release{};
+                m_KeyboardDev->EnqueueReport(release);
+                Sleep(15);
+            }
+            DetachPort(m_KeyboardPort);
+            m_KeyboardActive.store(false);
+            return true;
+        }
+        m_KeyboardHidReady.store(false);
+        if (m_KeyboardDev) m_KeyboardDev->SetReadyFlag(&m_KeyboardHidReady);
+        int port = 0;
+        if (!AttachBusId("1-4", true, port))
+        {
+            return false;
+        }
+        m_KeyboardPort = port;
+        m_KeyboardActive.store(true);
+        return true;
+    }
+
+    void UsbIpVirtualDevices::PushKeyboardReport(const VirtualKeyboardReport& report)
+    {
+        if (!m_KeyboardActive.load() || !m_KeyboardDev) return;
+        m_KeyboardDev->EnqueueReport(report);
     }
 
     bool UsbIpVirtualDevices::SetVirtualMicEnabled(bool enabled)
