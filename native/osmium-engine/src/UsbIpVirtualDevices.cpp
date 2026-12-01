@@ -54,7 +54,7 @@ namespace osmium
         constexpr ULONG kIoctlPlugoutHardware = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED,
                                                          FILE_READ_DATA | FILE_WRITE_DATA);
 
-#pragma pack(push, 8)
+#pragma pack(push, 1)
         struct UsbipVhciLocation
         {
             char busid[32];
