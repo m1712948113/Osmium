@@ -1592,7 +1592,7 @@ namespace osmium
         req.config.wsk_events = lowLatency;
 
         DWORD bytesRet = 0;
-        constexpr DWORD outLen = offsetof(UsbipIoctlPluginHardware, port) + sizeof(req.port);
+        constexpr DWORD outLen = sizeof(UsbipIoctlPluginHardware);
         BOOL ok = DeviceIoControl(vhci, kIoctlPluginHardwareOnce, &req, sizeof(req), &req, outLen, &bytesRet, nullptr);
         CloseHandle(vhci);
 
