@@ -485,12 +485,18 @@ namespace osmium
         BOOL haveCur = curThreadDesk &&
             GetUserObjectInformationW(curThreadDesk, UOI_NAME, curName, sizeof(curName), &curNeeded);
 
-        HDESK hRead = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-        if (!hRead) return false;
+        // Query the input desktop with DF_ALLOWOTHERACCOUNTHOOK as well. A plain
+        // OpenInputDesktop() fails with E_ACCESSDENIED while Winlogon is active, and
+        // returning early there prevented the SetThreadDesktop() below from ever running.
+        HDESK hRead = OpenInputDesktop(DF_ALLOWOTHERACCOUNTHOOK, FALSE, DESKTOP_READOBJECTS);
         wchar_t inName[128]{};
         DWORD inNeeded = 0;
-        BOOL haveIn = GetUserObjectInformationW(hRead, UOI_NAME, inName, sizeof(inName), &inNeeded);
-        CloseDesktop(hRead);
+        BOOL haveIn = FALSE;
+        if (hRead)
+        {
+            haveIn = GetUserObjectInformationW(hRead, UOI_NAME, inName, sizeof(inName), &inNeeded);
+            CloseDesktop(hRead);
+        }
 
         if (haveCur && haveIn && _wcsicmp(curName, inName) == 0)
         {
