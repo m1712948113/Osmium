@@ -1594,15 +1594,18 @@ namespace osmium
         DWORD bytesRet = 0;
         constexpr DWORD outLen = sizeof(UsbipIoctlPluginHardware);
         BOOL ok = DeviceIoControl(vhci, kIoctlPluginHardwareOnce, &req, sizeof(req), &req, outLen, &bytesRet, nullptr);
+        const DWORD ioctlError = GetLastError();
         CloseHandle(vhci);
+        OSM_LOG_INFO("VHCI sizes: req=%zu loc=%zu cfg=%zu outLen=%lu sizeField=%lu", sizeof(req),
+                     sizeof(UsbipVhciLocation), sizeof(UsbipVhciDeviceConfig), outLen, req.size);
 
         if (ok && req.port > 0)
         {
             outPort = req.port;
             return true;
         }
-        OSM_LOG_WARN("USB/IP attach %s failed (ioctl=%d err=%lu port=%d)", busId, ok ? 1 : 0,
-                     GetLastError(), req.port);
+        OSM_LOG_WARN("USB/IP attach %s failed (ioctl=%d err=%lu port=%d bytes=%lu)", busId, ok ? 1 : 0,
+                     ioctlError, req.port, bytesRet);
         return false;
     }
 
