@@ -1,4 +1,4 @@
-#define AppName       "Osmium"
+﻿#define AppName       "Osmium"
 #define AppVersion    "1.1.3"
 #define AppVersionNum "1.1.3"
 #define AppPublisher  "Osmium"
