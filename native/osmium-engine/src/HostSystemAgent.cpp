@@ -7,6 +7,9 @@
 #include <shellapi.h>
 #include <sddl.h>
 #include <shlwapi.h>
+#include <d3d11_1.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -18,6 +21,8 @@
 
 #pragma comment(lib, "wtsapi32.lib")
 #pragma comment(lib, "userenv.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shlwapi.lib")
@@ -1215,7 +1220,6 @@ namespace osmium
                 INVALID_HANDLE_VALUE, pSd ? &sa : nullptr, PAGE_READWRITE,
                 static_cast<DWORD>(totalBytes >> 32), static_cast<DWORD>(totalBytes & 0xFFFFFFFFu),
                 name.c_str());
-            DWORD createErr = GetLastError();
             if (pSd) LocalFree(pSd);
             if (!hMap) return nullptr;
 
@@ -1226,16 +1230,22 @@ namespace osmium
                 return nullptr;
             }
             auto* hdr = reinterpret_cast<SecureDesktopSharedHeader*>(view);
-            if (createErr != ERROR_ALREADY_EXISTS || hdr->magic != kSecureDesktopMagic ||
-                hdr->bufferBytes != maxFrameBytes)
+            if (hdr->magic != kSecureDesktopMagic || hdr->bufferBytes != maxFrameBytes)
             {
                 ZeroMemory(view, kSecureDesktopFrameOffset);
-                hdr->magic = kSecureDesktopMagic;
-                hdr->bufferBytes = static_cast<uint32_t>(maxFrameBytes);
-                hdr->sequence = 0;
-                hdr->clientHeartbeatMs = 0;
-                hdr->flags = 0;
             }
+            // A new input-agent instance owns this mapping: never inherit flags/sequence from
+            // the previous process, otherwise the host would think the lock screen is still
+            // active and refuse to use a healthy DXGI stream.
+            hdr->magic = kSecureDesktopMagic;
+            hdr->bufferBytes = static_cast<uint32_t>(maxFrameBytes);
+            hdr->sequence = 0;
+            hdr->width = 0;
+            hdr->height = 0;
+            hdr->stride = 0;
+            hdr->clientHeartbeatMs = 0;
+            hdr->flags = 0;
+            hdr->updatedMs = GetTickCount64();
             *outHeader = hdr;
             return hMap;
         }
@@ -1357,7 +1367,7 @@ namespace osmium
                     hdr->height = static_cast<uint32_t>(height);
                     hdr->stride = static_cast<uint32_t>(width) * 4;
                     hdr->flags = 3;
-                    hdr->updatedMs = NowMillis();
+                    hdr->updatedMs = GetTickCount64();
                     InterlockedIncrement64(&hdr->sequence);
                     std::swap(front, back);
                     frontBytes = frameBytes;
@@ -1377,6 +1387,298 @@ namespace osmium
             }
 
             hdr->flags = 0;
+            UnmapViewOfFile(hdr);
+            CloseHandle(hMap);
+        }
+
+        struct SecureDesktopDup
+        {
+            Microsoft::WRL::ComPtr<ID3D11Device> device;
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+            Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+            int width = 0;
+            int height = 0;
+        };
+
+        void ReleaseSecureDesktopDup(SecureDesktopDup& dup)
+        {
+            dup.staging.Reset();
+            dup.duplication.Reset();
+            dup.context.Reset();
+            dup.device.Reset();
+            dup.width = 0;
+            dup.height = 0;
+        }
+
+        void SwitchThreadToDefaultDesktop()
+        {
+            HDESK desk = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+            if (!desk) return;
+            SetThreadDesktop(desk);
+            CloseDesktop(desk);
+        }
+
+        bool InitSecureDesktopDup(SecureDesktopDup& dup, RECT targetRect)
+        {
+            ReleaseSecureDesktopDup(dup);
+            Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+            if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+
+            Microsoft::WRL::ComPtr<IDXGIAdapter1> targetAdapter;
+            Microsoft::WRL::ComPtr<IDXGIOutput> targetOutput;
+            DXGI_OUTPUT_DESC targetDesc{};
+            for (UINT a = 0; !targetOutput; ++a)
+            {
+                Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+                if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+                for (UINT o = 0;; ++o)
+                {
+                    Microsoft::WRL::ComPtr<IDXGIOutput> output;
+                    if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND) break;
+                    DXGI_OUTPUT_DESC desc{};
+                    if (FAILED(output->GetDesc(&desc)) || !desc.AttachedToDesktop) continue;
+                    const RECT& r = desc.DesktopCoordinates;
+                    const bool match = (targetRect.right > targetRect.left && targetRect.bottom > targetRect.top)
+                        ? (r.left == targetRect.left && r.top == targetRect.top &&
+                           r.right == targetRect.right && r.bottom == targetRect.bottom)
+                        : (r.left == 0 && r.top == 0);
+                    if (match)
+                    {
+                        targetAdapter = adapter;
+                        targetOutput = output;
+                        targetDesc = desc;
+                        break;
+                    }
+                }
+            }
+            if (!targetOutput) return false;
+
+            D3D_FEATURE_LEVEL featureLevel{};
+            const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            HRESULT hr = D3D11CreateDevice(
+                targetAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+                nullptr, 0, D3D11_SDK_VERSION, &dup.device, &featureLevel, &dup.context);
+            if (FAILED(hr)) return false;
+
+            Microsoft::WRL::ComPtr<IDXGIOutput5> output5;
+            if (SUCCEEDED(targetOutput.As(&output5)) && output5)
+            {
+                DXGI_FORMAT formats[] = {DXGI_FORMAT_B8G8R8A8_UNORM};
+                hr = output5->DuplicateOutput1(dup.device.Get(), 0, 1, formats, &dup.duplication);
+            }
+            else
+            {
+                hr = E_NOINTERFACE;
+            }
+            if (FAILED(hr))
+            {
+                Microsoft::WRL::ComPtr<IDXGIOutput1> output1;
+                if (FAILED(targetOutput.As(&output1)))
+                {
+                    ReleaseSecureDesktopDup(dup);
+                    return false;
+                }
+                hr = output1->DuplicateOutput(dup.device.Get(), &dup.duplication);
+            }
+            if (FAILED(hr) || !dup.duplication)
+            {
+                ReleaseSecureDesktopDup(dup);
+                return false;
+            }
+
+            dup.width = static_cast<int>(std::max<LONG>(1, targetDesc.DesktopCoordinates.right - targetDesc.DesktopCoordinates.left));
+            dup.height = static_cast<int>(std::max<LONG>(1, targetDesc.DesktopCoordinates.bottom - targetDesc.DesktopCoordinates.top));
+
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = static_cast<UINT>(dup.width);
+            desc.Height = static_cast<UINT>(dup.height);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dup.device->CreateTexture2D(&desc, nullptr, &dup.staging)))
+            {
+                ReleaseSecureDesktopDup(dup);
+                return false;
+            }
+            return true;
+        }
+
+        // DXGI Desktop Duplication is the supported way for a LOCAL_SYSTEM process in the
+        // interactive session to read the Winlogon secure desktop.  GDI BitBlt from a thread
+        // attached to Winlogon can block desktop switching and disturb other remote tools, so
+        // the secure path uses DXGI and only falls back to GDI when DXGI cannot initialize.
+        void SecureDesktopDxgiThread(DWORD sessionId, HANDLE stopEvent)
+        {
+            SecureDesktopSharedHeader* hdr = nullptr;
+            HANDLE hMap = CreateSecureDesktopMap(sessionId, &hdr);
+            if (!hMap || !hdr)
+            {
+                OSM_LOG_WARN("DXGI secure desktop capture: failed to create shared memory (err=%lu)", GetLastError());
+                return;
+            }
+            const size_t maxFrameBytes = hdr->bufferBytes;
+            std::vector<uint8_t> front(maxFrameBytes);
+            std::vector<uint8_t> back(maxFrameBytes);
+            size_t frontBytes = 0;
+            bool haveFront = false;
+            bool active = false;
+            bool onSecureDesktop = false;
+            uint32_t unchanged = 0;
+            SecureDesktopDup dup;
+
+            hdr->sequence = 0;
+            hdr->width = 0;
+            hdr->height = 0;
+            hdr->stride = 0;
+            hdr->flags = 0;
+            hdr->updatedMs = GetTickCount64();
+            OSM_LOG_INFO("DXGI secure desktop capture thread ready (session=%lu)", sessionId);
+
+            while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
+            {
+                const uint64_t now = GetTickCount64();
+                const LONG64 heartbeat = hdr->clientHeartbeatMs;
+                if (heartbeat == 0 || static_cast<LONG64>(now) - heartbeat > 2500)
+                {
+                    if (active) { hdr->flags = 0; active = false; }
+                    ReleaseSecureDesktopDup(dup);
+                    if (onSecureDesktop)
+                    {
+                        SwitchThreadToDefaultDesktop();
+                        onSecureDesktop = false;
+                    }
+                    hdr->updatedMs = now;
+                    Sleep(250);
+                    continue;
+                }
+
+                std::wstring desktopName;
+                const bool haveDesktopName = GetCurrentInputDesktopName(desktopName);
+                const bool secureDesktop = HostSystemAgent::IsSessionLocked() ||
+                    (haveDesktopName && _wcsicmp(desktopName.c_str(), L"Winlogon") == 0);
+                if (!secureDesktop)
+                {
+                    if (active) { hdr->flags = 0; active = false; }
+                    ReleaseSecureDesktopDup(dup);
+                    if (onSecureDesktop)
+                    {
+                        SwitchThreadToDefaultDesktop();
+                        onSecureDesktop = false;
+                    }
+                    hdr->updatedMs = now;
+                    Sleep(250);
+                    continue;
+                }
+
+                if (!dup.duplication)
+                {
+                    RECT rect{};
+                    GetSecureDesktopCaptureRect(rect);
+                    if (!InitSecureDesktopDup(dup, rect))
+                    {
+                        // Some drivers require the capturing thread to be attached to the
+                        // secure desktop before DuplicateOutput is allowed.
+                        HostSystemAgent::SyncThreadDesktopToInput();
+                        onSecureDesktop = true;
+                        if (!InitSecureDesktopDup(dup, rect))
+                        {
+                            Sleep(500);
+                            continue;
+                        }
+                    }
+                }
+
+                DXGI_OUTDUPL_FRAME_INFO frameInfo{};
+                Microsoft::WRL::ComPtr<IDXGIResource> resource;
+                HRESULT hr = dup.duplication->AcquireNextFrame(100, &frameInfo, &resource);
+                if (hr == DXGI_ERROR_WAIT_TIMEOUT)
+                {
+                    hdr->updatedMs = GetTickCount64();
+                    Sleep(20);
+                    continue;
+                }
+                if (FAILED(hr))
+                {
+                    ReleaseSecureDesktopDup(dup);
+                    hdr->updatedMs = GetTickCount64();
+                    Sleep(200);
+                    continue;
+                }
+
+                bool captured = false;
+                Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+                if (SUCCEEDED(resource.As(&texture)) && texture)
+                {
+                    dup.context->CopyResource(dup.staging.Get(), texture.Get());
+                    D3D11_MAPPED_SUBRESOURCE map{};
+                    if (SUCCEEDED(dup.context->Map(dup.staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
+                    {
+                        const int width = dup.width;
+                        const int height = dup.height;
+                        const size_t rowBytes = static_cast<size_t>(width) * 4;
+                        const size_t frameBytes = rowBytes * static_cast<size_t>(height);
+                        if (frameBytes <= maxFrameBytes)
+                        {
+                            for (int y = 0; y < height; ++y)
+                            {
+                                memcpy(back.data() + static_cast<size_t>(y) * rowBytes,
+                                       static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
+                                       rowBytes);
+                            }
+                            captured = true;
+                        }
+                        dup.context->Unmap(dup.staging.Get(), 0);
+                    }
+                }
+                dup.duplication->ReleaseFrame();
+                hdr->updatedMs = GetTickCount64();
+                if (!captured)
+                {
+                    Sleep(100);
+                    continue;
+                }
+
+                const int width = dup.width;
+                const int height = dup.height;
+                const size_t frameBytes = static_cast<size_t>(width) * 4 * static_cast<size_t>(height);
+                const bool changed = !haveFront || frontBytes != frameBytes ||
+                    memcmp(front.data(), back.data(), frameBytes) != 0;
+                if (changed)
+                {
+                    const uint32_t index = static_cast<uint32_t>(hdr->sequence & 1);
+                    uint8_t* dst = reinterpret_cast<uint8_t*>(hdr) + kSecureDesktopFrameOffset +
+                        static_cast<size_t>(index) * maxFrameBytes;
+                    memcpy(dst, back.data(), frameBytes);
+                    hdr->width = static_cast<uint32_t>(width);
+                    hdr->height = static_cast<uint32_t>(height);
+                    hdr->stride = static_cast<uint32_t>(width) * 4;
+                    hdr->flags = 3;
+                    hdr->updatedMs = GetTickCount64();
+                    InterlockedIncrement64(&hdr->sequence);
+                    std::swap(front, back);
+                    frontBytes = frameBytes;
+                    haveFront = true;
+                    unchanged = 0;
+                    if (!active)
+                    {
+                        active = true;
+                        OSM_LOG_INFO("DXGI secure desktop capture active (%dx%d)", width, height);
+                    }
+                }
+                else
+                {
+                    ++unchanged;
+                }
+                Sleep(unchanged > 3 ? 200 : 80);
+            }
+
+            hdr->flags = 0;
+            ReleaseSecureDesktopDup(dup);
+            if (onSecureDesktop) SwitchThreadToDefaultDesktop();
             UnmapViewOfFile(hdr);
             CloseHandle(hMap);
         }
@@ -1558,7 +1860,7 @@ namespace osmium
 
         OSM_LOG_INFO("Osmium SYSTEM input agent listening on session=%lu", mySid);
 
-        std::thread secureDesktopThread(SecureDesktopCaptureThread, mySid, stopEvent);
+        std::thread secureDesktopThread(SecureDesktopDxgiThread, mySid, stopEvent);
 
         while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
         {

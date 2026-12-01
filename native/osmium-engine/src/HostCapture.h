@@ -122,6 +122,8 @@ namespace osmium
         bool m_SecureDesktopActive = false;
         bool m_LoggedSecureDesktopUnavailable = false;
         bool m_RequestedSecureAgent = false;
+        bool m_SecureDesktopHasFrame = false;
+        uint64_t m_SecureDesktopEnteredMs = 0;
         uint64_t m_NextSecureDesktopProbeMs = 0;
 
         Microsoft::WRL::ComPtr<ID3D11Device> m_Device;

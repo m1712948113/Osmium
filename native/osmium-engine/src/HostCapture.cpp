@@ -1931,11 +1931,20 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         {
             if (TryCaptureSecureDesktop(outFrame))
             {
+                m_SecureDesktopHasFrame = true;
                 return true;
             }
-            // No new secure frame: keep the client on the last frame instead of hammering
-            // DXGI with reinitialization attempts that can never succeed while locked.
-            return false;
+            // Once a secure frame has arrived, a static lock screen legitimately has no new
+            // frames for seconds. But if no frame ever arrived, fall back to the normal capture
+            // path so a stale/false lock detection cannot leave a session permanently black.
+            if (!m_SecureDesktopHasFrame && NowMillis() - m_SecureDesktopEnteredMs > 2000)
+            {
+                // fall through to DXGI/GDI
+            }
+            else
+            {
+                return false;
+            }
         }
 
         // The host loop already paces frame sampling. Reuse the cached desktop if no update is ready.
@@ -2211,8 +2220,14 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
                 reinterpret_cast<const SecureDesktopSharedHeader*>(m_SecureDesktopView));
             if (hdr->magic == kSecureDesktopMagic && hdr->bufferBytes > 0)
             {
-                InterlockedExchange64(&hdr->clientHeartbeatMs, static_cast<LONG64>(now));
-                active = (hdr->flags & 1) != 0;
+                const uint64_t nowTick = GetTickCount64();
+                InterlockedExchange64(&hdr->clientHeartbeatMs, static_cast<LONG64>(nowTick));
+                const uint64_t updatedMs = hdr->updatedMs;
+                const bool fresh = updatedMs != 0 && nowTick >= updatedMs && (nowTick - updatedMs) < 3000;
+                // Only trust a fresh, fully published frame. A stale header left behind by a
+                // previous input-agent instance used to make the host ignore a perfectly healthy
+                // DXGI stream, so new sessions got no video at all after a lock-screen disconnect.
+                active = fresh && ((hdr->flags & 3) == 3);
             }
             else
             {
@@ -2239,6 +2254,11 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         if (active != m_SecureDesktopActive)
         {
             OSM_LOG_INFO("HostCapture secure-desktop capture %s", active ? "enabled" : "disabled");
+            if (active)
+            {
+                m_SecureDesktopHasFrame = false;
+                m_SecureDesktopEnteredMs = now;
+            }
         }
         m_SecureDesktopActive = active;
         return active;
@@ -2248,7 +2268,7 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
     {
         if (!m_SecureDesktopView) return false;
         const auto* hdr = reinterpret_cast<const SecureDesktopSharedHeader*>(m_SecureDesktopView);
-        if (hdr->magic != kSecureDesktopMagic || (hdr->flags & 2) == 0) return false;
+        if (hdr->magic != kSecureDesktopMagic || ((hdr->flags & 3) != 3)) return false;
 
         const LONG64 seq = hdr->sequence;
         if (seq == 0 || seq == m_LastSecureDesktopSeq) return false;
@@ -2281,6 +2301,7 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         outFrame.updated = true;
         outFrame.pixelRevision = ++m_LastFrameRevision;
         m_LastSecureDesktopSeq = seq;
+        m_SecureDesktopHasFrame = true;
         return true;
     }
 
@@ -2298,6 +2319,8 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         }
         m_LastSecureDesktopSeq = 0;
         m_SecureDesktopActive = false;
+        m_SecureDesktopHasFrame = false;
+        m_SecureDesktopEnteredMs = 0;
         m_NextSecureDesktopProbeMs = 0;
     }
 
