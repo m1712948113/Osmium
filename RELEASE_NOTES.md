@@ -19,11 +19,12 @@
 - 输入线程打开 Winlogon 桌面时改用 `DF_ALLOWOTHERACCOUNTHOOK + GENERIC_ALL`（与 Sunshine 的做法一致）。
 - 新增 USB HID 虚拟键盘：锁屏/UAC 密码框走真实 HID 键盘设备注入，不再依赖会被 LogonUI 过滤的 SendInput。
 - 虚拟键盘改由 SYSTEM 输入代理挂载，避免用户态进程没有权限操作 VHCI 驱动；输入代理日志写入 `C:\ProgramData\Osmium\ServiceProfile\logs\input-agent.log`。
+- 修复输入代理未初始化 Winsock 导致虚拟 USB 设备服务器启动失败的问题。
 
 ## 其他改进
 
 - 降低锁屏 / 安全桌面状态下重复初始化 DXGI 造成的日志刷屏。
-- 安装包版本号更新为 1.1.3（修订构建 c4a523f）。
+- 安装包版本号更新为 1.1.3（修订构建 594290c）。
 
 ## 安装说明
 
