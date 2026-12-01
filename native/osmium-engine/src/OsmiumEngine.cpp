@@ -4053,6 +4053,21 @@ OSMIUM_API int32_t Osmium_RunInputAgent(void)
     return HostSystemAgent::RunInputAgentMain();
 }
 
+OSMIUM_API int32_t Osmium_TestVirtualKeyboardServer(void)
+{
+    WSADATA wsaData{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) return 1;
+    UsbIpVirtualDevices devices;
+    if (!devices.StartServer())
+    {
+        WSACleanup();
+        return 2;
+    }
+    Sleep(60000);
+    WSACleanup();
+    return 0;
+}
+
 OSMIUM_API int32_t Osmium_TestVirtualKeyboard(void)
 {
     WSADATA wsaData{};

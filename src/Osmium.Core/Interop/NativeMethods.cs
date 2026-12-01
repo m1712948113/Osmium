@@ -406,6 +406,9 @@ public static class NativeMethods
     public static extern int Osmium_TestVirtualKeyboard();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int Osmium_TestVirtualKeyboardServer();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     public static extern int Osmium_InstallSystemService();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
