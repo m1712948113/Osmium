@@ -2207,7 +2207,8 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         bool active = false;
         if (m_SecureDesktopView)
         {
-            const auto* hdr = reinterpret_cast<const SecureDesktopSharedHeader*>(m_SecureDesktopView);
+            auto* hdr = const_cast<SecureDesktopSharedHeader*>(
+                reinterpret_cast<const SecureDesktopSharedHeader*>(m_SecureDesktopView));
             if (hdr->magic == kSecureDesktopMagic && hdr->bufferBytes > 0)
             {
                 InterlockedExchange64(&hdr->clientHeartbeatMs, static_cast<LONG64>(now));
