@@ -35,6 +35,11 @@ namespace osmium
         constexpr wchar_t kOneShotSvcName[] = L"OsmiumSasOnceSvc";
         constexpr wchar_t kSysPipeName[] = L"\\\\.\\pipe\\OsmiumSystemAgentPipe";
 
+        // Display rect shared with the secure-desktop capture thread. The app sends this
+        // through SetDisplayRect so the SYSTEM agent captures the same monitor as the stream.
+        std::mutex g_DisplayRectMutex;
+        RECT g_DisplayRect{0, 0, 0, 0};
+
         using PfnSendSAS = VOID(WINAPI*)(BOOL AsUser);
 
         PfnSendSAS ResolveSendSas()
@@ -1175,6 +1180,207 @@ namespace osmium
             ReportSvcStatus(SERVICE_STOPPED);
         }
 
+        bool GetSecureDesktopCaptureRect(RECT& outRect)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_DisplayRectMutex);
+                outRect = g_DisplayRect;
+            }
+            if (outRect.right > outRect.left && outRect.bottom > outRect.top)
+            {
+                return true;
+            }
+            outRect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            outRect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            outRect.right = outRect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            outRect.bottom = outRect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            return outRect.right > outRect.left && outRect.bottom > outRect.top;
+        }
+
+        HANDLE CreateSecureDesktopMap(DWORD sessionId, SecureDesktopSharedHeader** outHeader)
+        {
+            *outHeader = nullptr;
+            std::wstring name = HostSystemAgent::GetSecureDesktopMapName(sessionId);
+            PSECURITY_DESCRIPTOR pSd = nullptr;
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:(A;;GA;;;SY)(A;;GRGW;;;AU)S:(ML;;NW;;;ME)", SDDL_REVISION_1, &pSd, nullptr);
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = pSd;
+
+            const size_t maxFrameBytes =
+                static_cast<size_t>(kSecureDesktopMaxWidth) * kSecureDesktopMaxHeight * 4;
+            const size_t totalBytes = kSecureDesktopFrameOffset + maxFrameBytes * 2;
+            HANDLE hMap = CreateFileMappingW(
+                INVALID_HANDLE_VALUE, pSd ? &sa : nullptr, PAGE_READWRITE,
+                static_cast<DWORD>(totalBytes >> 32), static_cast<DWORD>(totalBytes & 0xFFFFFFFFu),
+                name.c_str());
+            DWORD createErr = GetLastError();
+            if (pSd) LocalFree(pSd);
+            if (!hMap) return nullptr;
+
+            auto* view = static_cast<uint8_t*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, totalBytes));
+            if (!view)
+            {
+                CloseHandle(hMap);
+                return nullptr;
+            }
+            auto* hdr = reinterpret_cast<SecureDesktopSharedHeader*>(view);
+            if (createErr != ERROR_ALREADY_EXISTS || hdr->magic != kSecureDesktopMagic ||
+                hdr->bufferBytes != maxFrameBytes)
+            {
+                ZeroMemory(view, kSecureDesktopFrameOffset);
+                hdr->magic = kSecureDesktopMagic;
+                hdr->bufferBytes = static_cast<uint32_t>(maxFrameBytes);
+                hdr->sequence = 0;
+                hdr->clientHeartbeatMs = 0;
+                hdr->flags = 0;
+            }
+            *outHeader = hdr;
+            return hMap;
+        }
+
+        void SecureDesktopCaptureThread(DWORD sessionId, HANDLE stopEvent)
+        {
+            SecureDesktopSharedHeader* hdr = nullptr;
+            HANDLE hMap = CreateSecureDesktopMap(sessionId, &hdr);
+            if (!hMap || !hdr)
+            {
+                OSM_LOG_WARN("Secure desktop capture: failed to create shared memory (err=%lu)", GetLastError());
+                return;
+            }
+            const size_t maxFrameBytes = hdr->bufferBytes;
+            std::vector<uint8_t> front(maxFrameBytes);
+            std::vector<uint8_t> back(maxFrameBytes);
+            size_t frontBytes = 0;
+            bool haveFront = false;
+            bool active = false;
+            uint32_t unchanged = 0;
+            OSM_LOG_INFO("Secure desktop capture thread ready (session=%lu)", sessionId);
+
+            while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
+            {
+                const LONG64 heartbeat = hdr->clientHeartbeatMs;
+                if (heartbeat == 0 || static_cast<LONG64>(NowMillis()) - heartbeat > 5000)
+                {
+                    if (active) { hdr->flags = 0; active = false; }
+                    Sleep(500);
+                    continue;
+                }
+                if (!HostSystemAgent::SyncThreadDesktopToInput())
+                {
+                    if (active) { hdr->flags = 0; active = false; }
+                    Sleep(250);
+                    continue;
+                }
+                std::wstring desktopName;
+                if (!GetCurrentInputDesktopName(desktopName) ||
+                    _wcsicmp(desktopName.c_str(), L"Winlogon") != 0)
+                {
+                    if (active) { hdr->flags = 0; active = false; }
+                    Sleep(250);
+                    continue;
+                }
+                RECT rect{};
+                if (!GetSecureDesktopCaptureRect(rect))
+                {
+                    hdr->flags = 0;
+                    Sleep(250);
+                    continue;
+                }
+                const int width = rect.right - rect.left;
+                const int height = rect.bottom - rect.top;
+                const size_t frameBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+                if (width <= 0 || height <= 0 || frameBytes > maxFrameBytes)
+                {
+                    hdr->flags = 0;
+                    Sleep(250);
+                    continue;
+                }
+
+                HDC screenDc = GetDC(nullptr);
+                HDC memDc = screenDc ? CreateCompatibleDC(screenDc) : nullptr;
+                void* bits = nullptr;
+                HBITMAP dib = nullptr;
+                HGDIOBJ oldObj = nullptr;
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bmi.bmiHeader.biWidth = width;
+                bmi.bmiHeader.biHeight = -height;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                if (screenDc && memDc)
+                {
+                    dib = CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+                }
+                bool captured = false;
+                if (dib && bits && memDc)
+                {
+                    oldObj = SelectObject(memDc, dib);
+                    captured = BitBlt(memDc, 0, 0, width, height, screenDc, rect.left, rect.top,
+                                      SRCCOPY | CAPTUREBLT) != FALSE;
+                    if (captured)
+                    {
+                        CURSORINFO ci{};
+                        ci.cbSize = sizeof(ci);
+                        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor)
+                        {
+                            const int cx = ci.ptScreenPos.x - rect.left;
+                            const int cy = ci.ptScreenPos.y - rect.top;
+                            DrawIconEx(memDc, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+                        }
+                        memcpy(back.data(), bits, frameBytes);
+                    }
+                }
+                if (oldObj) SelectObject(memDc, oldObj);
+                if (dib) DeleteObject(dib);
+                if (memDc) DeleteDC(memDc);
+                if (screenDc) ReleaseDC(nullptr, screenDc);
+
+                if (!captured)
+                {
+                    if (active) { hdr->flags = 0; active = false; }
+                    Sleep(250);
+                    continue;
+                }
+
+                const bool changed = !haveFront || frontBytes != frameBytes ||
+                    memcmp(front.data(), back.data(), frameBytes) != 0;
+                if (changed)
+                {
+                    const uint32_t index = static_cast<uint32_t>(hdr->sequence & 1);
+                    uint8_t* dst = reinterpret_cast<uint8_t*>(hdr) + kSecureDesktopFrameOffset +
+                        static_cast<size_t>(index) * maxFrameBytes;
+                    memcpy(dst, back.data(), frameBytes);
+                    hdr->width = static_cast<uint32_t>(width);
+                    hdr->height = static_cast<uint32_t>(height);
+                    hdr->stride = static_cast<uint32_t>(width) * 4;
+                    hdr->flags = 3;
+                    hdr->updatedMs = NowMillis();
+                    InterlockedIncrement64(&hdr->sequence);
+                    std::swap(front, back);
+                    frontBytes = frameBytes;
+                    haveFront = true;
+                    unchanged = 0;
+                    if (!active)
+                    {
+                        active = true;
+                        OSM_LOG_INFO("Secure desktop capture active (%dx%d)", width, height);
+                    }
+                }
+                else
+                {
+                    ++unchanged;
+                }
+                Sleep(unchanged > 4 ? 200 : 60);
+            }
+
+            hdr->flags = 0;
+            UnmapViewOfFile(hdr);
+            CloseHandle(hMap);
+        }
+
         struct InputAgentWorker
         {
             std::thread th;
@@ -1220,6 +1426,10 @@ namespace osmium
                         RECT rect{};
                         memcpy(&rect, payload, sizeof(RECT));
                         injector.SetTargetDisplayRect(rect);
+                        {
+                            std::lock_guard<std::mutex> lock(g_DisplayRectMutex);
+                            g_DisplayRect = rect;
+                        }
                     }
                     break;
                 case AgentInputOp::InjectPacket:
@@ -1246,6 +1456,27 @@ namespace osmium
     std::wstring HostSystemAgent::GetInputAgentPipeName(DWORD sessionId)
     {
         return L"\\\\.\\pipe\\OsmiumInputAgentPipe_" + std::to_wstring(sessionId);
+    }
+
+    std::wstring HostSystemAgent::GetSecureDesktopMapName(DWORD sessionId)
+    {
+        return std::wstring(kSecureDesktopMapPrefix) + std::to_wstring(sessionId);
+    }
+
+    HANDLE HostSystemAgent::OpenSecureDesktopMap(DWORD sessionId, const uint8_t** outView)
+    {
+        if (outView) *outView = nullptr;
+        std::wstring name = GetSecureDesktopMapName(sessionId);
+        HANDLE hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name.c_str());
+        if (!hMap) return nullptr;
+        void* view = MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0);
+        if (!view)
+        {
+            CloseHandle(hMap);
+            return nullptr;
+        }
+        if (outView) *outView = static_cast<const uint8_t*>(view);
+        return hMap;
     }
 
     bool HostSystemAgent::RequestServiceEnsureInputAgent(DWORD timeoutMs)
@@ -1327,6 +1558,8 @@ namespace osmium
 
         OSM_LOG_INFO("Osmium SYSTEM input agent listening on session=%lu", mySid);
 
+        std::thread secureDesktopThread(SecureDesktopCaptureThread, mySid, stopEvent);
+
         while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
         {
             pruneFinishedWorkers();
@@ -1378,6 +1611,11 @@ namespace osmium
             if (w->th.joinable()) w->th.join();
         }
         workers.clear();
+
+        if (secureDesktopThread.joinable())
+        {
+            secureDesktopThread.join();
+        }
 
         if (pPipeSd) LocalFree(pPipeSd);
         CloseHandle(stopEvent);

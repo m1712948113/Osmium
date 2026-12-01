@@ -412,6 +412,7 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
 
     void HostCapture::Shutdown()
     {
+        CloseSecureDesktopMap();
         ReleaseD3DResources();
         ReleaseCursorScratch();
         m_LastFramePixels.clear();
@@ -1144,7 +1145,12 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         }
         if (FAILED(hr))
         {
-            OSM_LOG_WARN("DuplicateOutput1 failed (hr=0x%08X), falling back to DuplicateOutput", hr);
+            ++m_DuplInitAttempts;
+            if (m_DuplInitAttempts <= 3 || (m_DuplInitAttempts % 20) == 0)
+            {
+                OSM_LOG_WARN("DuplicateOutput1 failed (hr=0x%08X), falling back to DuplicateOutput (attempt %u)",
+                             hr, m_DuplInitAttempts);
+            }
             ComPtr<IDXGIOutput1> output1;
             if (FAILED(targetOutput.As(&output1)))
             {
@@ -1184,6 +1190,7 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         m_HasLastFrame = false;
         m_LastDxgiFrameOrGdiProbeMs = 0;
         m_InitialHdrTimeouts = 0;
+        m_DuplInitAttempts = 0;
         OSM_LOG_INFO("HostCapture DXGI duplication ready (%dx%d, cs=%d, hdr=%d, sdrWhite=%.2fx)",
                      m_Width, m_Height, static_cast<int>(m_OutputColorSpace), m_OutputIsHdr ? 1 : 0, m_SdrWhiteScale);
         return true;
@@ -1915,6 +1922,22 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
             return true;
         };
 
+        // A locked session or UAC prompt runs on the Winlogon secure desktop. DXGI Desktop
+        // Duplication can neither reinitialize nor capture it from a user-session process
+        // (AcquireNextFrame -> DXGI_ERROR_ACCESS_LOST, DuplicateOutput -> E_ACCESSDENIED),
+        // which used to leave the client frozen right when the password box appeared.
+        // The SYSTEM input agent captures that desktop into shared memory instead.
+        if (!privacyActive() && IsSecureDesktopActive())
+        {
+            if (TryCaptureSecureDesktop(outFrame))
+            {
+                return true;
+            }
+            // No new secure frame: keep the client on the last frame instead of hammering
+            // DXGI with reinitialization attempts that can never succeed while locked.
+            return false;
+        }
+
         // The host loop already paces frame sampling. Reuse the cached desktop if no update is ready.
         const int minWaitMs = !m_HasLastFrame && m_OutputIsHdr ? 40 : 0;
         // [PATCH] 有缓存帧时也必须给 DXGI 一个非零等待窗口。
@@ -2159,6 +2182,122 @@ float4 main(float4 pos : SV_POSITION) : SV_TARGET {
         ++m_DiagNewFrames;
 
         return copyCachedFrame(true);
+    }
+
+    bool HostCapture::IsSecureDesktopActive()
+    {
+        const uint64_t now = NowMillis();
+        if (m_NextSecureDesktopProbeMs != 0 && now < m_NextSecureDesktopProbeMs)
+        {
+            return m_SecureDesktopActive;
+        }
+        m_NextSecureDesktopProbeMs = now + 200;
+
+        if (!m_SecureDesktopView)
+        {
+            DWORD sessionId = 0;
+            if (ProcessIdToSessionId(GetCurrentProcessId(), &sessionId))
+            {
+                const uint8_t* view = nullptr;
+                m_SecureDesktopMap = HostSystemAgent::OpenSecureDesktopMap(sessionId, &view);
+                m_SecureDesktopView = view;
+            }
+        }
+
+        bool active = false;
+        if (m_SecureDesktopView)
+        {
+            const auto* hdr = reinterpret_cast<const SecureDesktopSharedHeader*>(m_SecureDesktopView);
+            if (hdr->magic == kSecureDesktopMagic && hdr->bufferBytes > 0)
+            {
+                InterlockedExchange64(&hdr->clientHeartbeatMs, static_cast<LONG64>(now));
+                active = (hdr->flags & 1) != 0;
+            }
+            else
+            {
+                CloseSecureDesktopMap();
+            }
+        }
+        if (!active)
+        {
+            active = HostSystemAgent::IsSessionLocked();
+            if (active && !m_SecureDesktopView)
+            {
+                if (!m_RequestedSecureAgent)
+                {
+                    m_RequestedSecureAgent = true;
+                    HostSystemAgent::RequestServiceEnsureInputAgent(1500);
+                }
+                if (!m_LoggedSecureDesktopUnavailable)
+                {
+                    m_LoggedSecureDesktopUnavailable = true;
+                    OSM_LOG_WARN("Secure desktop capture agent is not ready yet; requesting SYSTEM input agent");
+                }
+            }
+        }
+        if (active != m_SecureDesktopActive)
+        {
+            OSM_LOG_INFO("HostCapture secure-desktop capture %s", active ? "enabled" : "disabled");
+        }
+        m_SecureDesktopActive = active;
+        return active;
+    }
+
+    bool HostCapture::TryCaptureSecureDesktop(CapturedFrame& outFrame)
+    {
+        if (!m_SecureDesktopView) return false;
+        const auto* hdr = reinterpret_cast<const SecureDesktopSharedHeader*>(m_SecureDesktopView);
+        if (hdr->magic != kSecureDesktopMagic || (hdr->flags & 2) == 0) return false;
+
+        const LONG64 seq = hdr->sequence;
+        if (seq == 0 || seq == m_LastSecureDesktopSeq) return false;
+        std::atomic_thread_fence(std::memory_order_acquire);
+
+        const uint32_t width = hdr->width;
+        const uint32_t height = hdr->height;
+        const uint32_t stride = hdr->stride;
+        const uint32_t maxBytes = hdr->bufferBytes;
+        if (width == 0 || height == 0 || stride < width * 4 ||
+            width > kSecureDesktopMaxWidth || height > kSecureDesktopMaxHeight)
+        {
+            return false;
+        }
+        const size_t bytes = static_cast<size_t>(stride) * static_cast<size_t>(height);
+        if (bytes > maxBytes) return false;
+
+        const uint32_t index = static_cast<uint32_t>((seq - 1) & 1);
+        const uint8_t* src = m_SecureDesktopView + kSecureDesktopFrameOffset +
+            static_cast<size_t>(index) * static_cast<size_t>(maxBytes);
+
+        outFrame.pixels.resize(bytes);
+        memcpy(outFrame.pixels.data(), src, bytes);
+        outFrame.width = static_cast<int>(width);
+        outFrame.height = static_cast<int>(height);
+        outFrame.stride = static_cast<int>(stride);
+        outFrame.isHdr10Pq = false;
+        outFrame.isNv12 = false;
+        outFrame.nv12Texture.Reset();
+        outFrame.updated = true;
+        outFrame.pixelRevision = ++m_LastFrameRevision;
+        m_LastSecureDesktopSeq = seq;
+        return true;
+    }
+
+    void HostCapture::CloseSecureDesktopMap()
+    {
+        if (m_SecureDesktopView)
+        {
+            UnmapViewOfFile(m_SecureDesktopView);
+            m_SecureDesktopView = nullptr;
+        }
+        if (m_SecureDesktopMap)
+        {
+            CloseHandle(m_SecureDesktopMap);
+            m_SecureDesktopMap = nullptr;
+        }
+        m_LastSecureDesktopSeq = 0;
+        m_SecureDesktopActive = false;
+        m_NextSecureDesktopProbeMs = 0;
     }
 
     bool HostCapture::CaptureViaGdi(CapturedFrame& outFrame, bool captureCursor)

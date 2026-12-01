@@ -75,6 +75,9 @@ namespace osmium
         bool RefreshCachedNv12Cursor(bool keepOnGpu, bool captureCursor);
         bool RefreshMonitorBoundsForGdi();
         bool CaptureViaGdi(CapturedFrame& outFrame, bool captureCursor);
+        bool IsSecureDesktopActive();
+        bool TryCaptureSecureDesktop(CapturedFrame& outFrame);
+        void CloseSecureDesktopMap();
         void OverlayCursor(CapturedFrame& frame);
         bool EnsureHdrTonemapPipeline(UINT width, UINT height, DXGI_FORMAT srcFmt, DXGI_FORMAT dstFmt);
         bool ConvertAcquiredTexture(ID3D11Texture2D* srcTex, const D3D11_TEXTURE2D_DESC& srcDesc, bool outputPqHdr,
@@ -100,6 +103,7 @@ namespace osmium
         uint64_t m_LastDxgiFrameOrGdiProbeMs = 0;
         uint32_t m_InitialHdrTimeouts = 0;
         uint32_t m_ConsecutiveDuplFailures = 0;
+        uint32_t m_DuplInitAttempts = 0;
         // [PATCH] 连续多少次 AcquireNextFrame 没等到新帧；用来把等待窗口自适应放大。
         uint32_t m_TimeoutsSinceFrame = 0;
         // [PATCH] 诊断计数：每 2 秒打一次，用来判断 duplication 到底是"没帧"还是"被判成没变化"。
@@ -110,6 +114,15 @@ namespace osmium
         uint64_t m_DiagLastLogMs = 0;
         int m_DiagLastWaitMs = 0;
         DXGI_FORMAT m_LastLoggedAcqFmt = DXGI_FORMAT_UNKNOWN;
+
+        // SYSTEM-agent secure-desktop (lock screen / UAC) capture shared memory.
+        HANDLE m_SecureDesktopMap = nullptr;
+        const uint8_t* m_SecureDesktopView = nullptr;
+        LONG64 m_LastSecureDesktopSeq = 0;
+        bool m_SecureDesktopActive = false;
+        bool m_LoggedSecureDesktopUnavailable = false;
+        bool m_RequestedSecureAgent = false;
+        uint64_t m_NextSecureDesktopProbeMs = 0;
 
         Microsoft::WRL::ComPtr<ID3D11Device> m_Device;
         Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_Context;
