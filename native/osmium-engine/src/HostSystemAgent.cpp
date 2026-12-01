@@ -1412,14 +1412,6 @@ namespace osmium
             dup.height = 0;
         }
 
-        void SwitchThreadToDefaultDesktop()
-        {
-            HDESK desk = OpenDesktopW(L"Default", 0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
-            if (!desk) return;
-            SetThreadDesktop(desk);
-            CloseDesktop(desk);
-        }
-
         bool EnsureSecureStaging(SecureDesktopDup& dup, DXGI_FORMAT format);
 
         bool InitSecureDesktopDup(SecureDesktopDup& dup, RECT targetRect)
@@ -1606,9 +1598,9 @@ namespace osmium
         }
 
         // DXGI Desktop Duplication is the supported way for a LOCAL_SYSTEM process in the
-        // interactive session to read the Winlogon secure desktop.  GDI BitBlt from a thread
-        // attached to Winlogon can block desktop switching and disturb other remote tools, so
-        // the secure path uses DXGI and only falls back to GDI when DXGI cannot initialize.
+        // interactive session to read the Winlogon secure desktop. It does not require the
+        // capturing thread to attach to Winlogon; keeping the thread on the normal desktop
+        // avoids blocking desktop switches and disturbing other remote tools.
         void SecureDesktopDxgiThread(DWORD sessionId, HANDLE stopEvent)
         {
             SecureDesktopSharedHeader* hdr = nullptr;
@@ -1624,7 +1616,6 @@ namespace osmium
             size_t frontBytes = 0;
             bool haveFront = false;
             bool active = false;
-            bool onSecureDesktop = false;
             uint32_t unchanged = 0;
             SecureDesktopDup dup;
 
@@ -1644,11 +1635,6 @@ namespace osmium
                 {
                     if (active) { hdr->flags = 0; active = false; }
                     ReleaseSecureDesktopDup(dup);
-                    if (onSecureDesktop)
-                    {
-                        SwitchThreadToDefaultDesktop();
-                        onSecureDesktop = false;
-                    }
                     hdr->updatedMs = now;
                     Sleep(250);
                     continue;
@@ -1662,11 +1648,6 @@ namespace osmium
                 {
                     if (active) { hdr->flags = 0; active = false; }
                     ReleaseSecureDesktopDup(dup);
-                    if (onSecureDesktop)
-                    {
-                        SwitchThreadToDefaultDesktop();
-                        onSecureDesktop = false;
-                    }
                     hdr->updatedMs = now;
                     Sleep(250);
                     continue;
@@ -1678,15 +1659,8 @@ namespace osmium
                     GetSecureDesktopCaptureRect(rect);
                     if (!InitSecureDesktopDup(dup, rect))
                     {
-                        // Some drivers require the capturing thread to be attached to the
-                        // secure desktop before DuplicateOutput is allowed.
-                        HostSystemAgent::SyncThreadDesktopToInput();
-                        onSecureDesktop = true;
-                        if (!InitSecureDesktopDup(dup, rect))
-                        {
-                            Sleep(500);
-                            continue;
-                        }
+                        Sleep(500);
+                        continue;
                     }
                 }
 
@@ -1777,7 +1751,6 @@ namespace osmium
 
             hdr->flags = 0;
             ReleaseSecureDesktopDup(dup);
-            if (onSecureDesktop) SwitchThreadToDefaultDesktop();
             UnmapViewOfFile(hdr);
             CloseHandle(hMap);
         }
