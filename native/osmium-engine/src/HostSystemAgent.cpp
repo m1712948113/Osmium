@@ -1397,6 +1397,7 @@ namespace osmium
             Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
             Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication;
             Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+            DXGI_FORMAT stagingFormat = DXGI_FORMAT_UNKNOWN;
             int width = 0;
             int height = 0;
         };
@@ -1418,6 +1419,8 @@ namespace osmium
             SetThreadDesktop(desk);
             CloseDesktop(desk);
         }
+
+        bool EnsureSecureStaging(SecureDesktopDup& dup, DXGI_FORMAT format);
 
         bool InitSecureDesktopDup(SecureDesktopDup& dup, RECT targetRect)
         {
@@ -1490,21 +1493,116 @@ namespace osmium
             dup.width = static_cast<int>(std::max<LONG>(1, targetDesc.DesktopCoordinates.right - targetDesc.DesktopCoordinates.left));
             dup.height = static_cast<int>(std::max<LONG>(1, targetDesc.DesktopCoordinates.bottom - targetDesc.DesktopCoordinates.top));
 
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = static_cast<UINT>(dup.width);
-            desc.Height = static_cast<UINT>(dup.height);
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(dup.device->CreateTexture2D(&desc, nullptr, &dup.staging)))
+            if (!EnsureSecureStaging(dup, DXGI_FORMAT_B8G8R8A8_UNORM))
             {
                 ReleaseSecureDesktopDup(dup);
                 return false;
             }
             return true;
+        }
+
+        float HalfToFloat(uint16_t value)
+        {
+            const uint32_t sign = static_cast<uint32_t>(value & 0x8000u) << 16;
+            uint32_t exponent = (value >> 10) & 0x1Fu;
+            uint32_t mantissa = value & 0x3FFu;
+            uint32_t bits = 0;
+            if (exponent == 0)
+            {
+                if (mantissa == 0)
+                {
+                    bits = sign;
+                }
+                else
+                {
+                    exponent = 127 - 15 + 1;
+                    while ((mantissa & 0x400u) == 0)
+                    {
+                        mantissa <<= 1;
+                        --exponent;
+                    }
+                    mantissa &= 0x3FFu;
+                    bits = sign | (exponent << 23) | (mantissa << 13);
+                }
+            }
+            else if (exponent == 31)
+            {
+                bits = sign | 0x7F800000u | (mantissa << 13);
+            }
+            else
+            {
+                bits = sign | ((exponent + 127 - 15) << 23) | (mantissa << 13);
+            }
+            float result = 0.0f;
+            memcpy(&result, &bits, sizeof(result));
+            return result;
+        }
+
+        uint8_t FloatToByte(float value)
+        {
+            if (!(value > 0.0f)) return 0;
+            if (value >= 1.0f) return 255;
+            return static_cast<uint8_t>(value * 255.0f + 0.5f);
+        }
+
+        bool EnsureSecureStaging(SecureDesktopDup& dup, DXGI_FORMAT format)
+        {
+            if (dup.staging && dup.stagingFormat == format) return true;
+            dup.staging.Reset();
+            dup.stagingFormat = DXGI_FORMAT_UNKNOWN;
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = static_cast<UINT>(dup.width);
+            desc.Height = static_cast<UINT>(dup.height);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = format;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dup.device->CreateTexture2D(&desc, nullptr, &dup.staging))) return false;
+            dup.stagingFormat = format;
+            return true;
+        }
+
+        void ConvertSecureFrameToBgra(const uint8_t* src, UINT rowPitch, int width, int height,
+                                      DXGI_FORMAT format, std::vector<uint8_t>& dst)
+        {
+            const size_t outStride = static_cast<size_t>(width) * 4;
+            for (int y = 0; y < height; ++y)
+            {
+                const uint8_t* srcRow = src + static_cast<size_t>(y) * rowPitch;
+                uint8_t* dstRow = dst.data() + static_cast<size_t>(y) * outStride;
+                if (format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+                {
+                    const auto* pixels = reinterpret_cast<const uint16_t*>(srcRow);
+                    for (int x = 0; x < width; ++x)
+                    {
+                        const float r = HalfToFloat(pixels[x * 4 + 0]);
+                        const float g = HalfToFloat(pixels[x * 4 + 1]);
+                        const float b = HalfToFloat(pixels[x * 4 + 2]);
+                        dstRow[x * 4 + 0] = FloatToByte(b);
+                        dstRow[x * 4 + 1] = FloatToByte(g);
+                        dstRow[x * 4 + 2] = FloatToByte(r);
+                        dstRow[x * 4 + 3] = 255;
+                    }
+                }
+                else if (format == DXGI_FORMAT_R10G10B10A2_UNORM)
+                {
+                    const auto* pixels = reinterpret_cast<const uint32_t*>(srcRow);
+                    for (int x = 0; x < width; ++x)
+                    {
+                        const uint32_t v = pixels[x];
+                        dstRow[x * 4 + 0] = static_cast<uint8_t>(((v >> 20) & 0x3FFu) * 255u / 1023u);
+                        dstRow[x * 4 + 1] = static_cast<uint8_t>(((v >> 10) & 0x3FFu) * 255u / 1023u);
+                        dstRow[x * 4 + 2] = static_cast<uint8_t>((v & 0x3FFu) * 255u / 1023u);
+                        dstRow[x * 4 + 3] = 255;
+                    }
+                }
+                else
+                {
+                    memcpy(dstRow, srcRow, outStride);
+                }
+            }
         }
 
         // DXGI Desktop Duplication is the supported way for a LOCAL_SYSTEM process in the
@@ -1613,25 +1711,26 @@ namespace osmium
                 Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
                 if (SUCCEEDED(resource.As(&texture)) && texture)
                 {
-                    dup.context->CopyResource(dup.staging.Get(), texture.Get());
-                    D3D11_MAPPED_SUBRESOURCE map{};
-                    if (SUCCEEDED(dup.context->Map(dup.staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
+                    D3D11_TEXTURE2D_DESC textureDesc{};
+                    texture->GetDesc(&textureDesc);
+                    if (EnsureSecureStaging(dup, textureDesc.Format))
                     {
-                        const int width = dup.width;
-                        const int height = dup.height;
-                        const size_t rowBytes = static_cast<size_t>(width) * 4;
-                        const size_t frameBytes = rowBytes * static_cast<size_t>(height);
-                        if (frameBytes <= maxFrameBytes)
+                        dup.context->CopyResource(dup.staging.Get(), texture.Get());
+                        D3D11_MAPPED_SUBRESOURCE map{};
+                        if (SUCCEEDED(dup.context->Map(dup.staging.Get(), 0, D3D11_MAP_READ, 0, &map)))
                         {
-                            for (int y = 0; y < height; ++y)
+                            const int width = dup.width;
+                            const int height = dup.height;
+                            const size_t rowBytes = static_cast<size_t>(width) * 4;
+                            const size_t frameBytes = rowBytes * static_cast<size_t>(height);
+                            if (frameBytes <= maxFrameBytes)
                             {
-                                memcpy(back.data() + static_cast<size_t>(y) * rowBytes,
-                                       static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
-                                       rowBytes);
+                                ConvertSecureFrameToBgra(static_cast<const uint8_t*>(map.pData), map.RowPitch,
+                                                         width, height, textureDesc.Format, back);
+                                captured = true;
                             }
-                            captured = true;
+                            dup.context->Unmap(dup.staging.Get(), 0);
                         }
-                        dup.context->Unmap(dup.staging.Get(), 0);
                     }
                 }
                 dup.duplication->ReleaseFrame();
