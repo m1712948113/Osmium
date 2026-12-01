@@ -1,6 +1,7 @@
 #include "HostSystemAgent.h"
 #include "HostInputInjector.h"
 #include "DriverSetupHelper.h"
+#include "UsbIpVirtualDevices.h"
 
 #include <wtsapi32.h>
 #include <userenv.h>
@@ -44,6 +45,11 @@ namespace osmium
         // through SetDisplayRect so the SYSTEM agent captures the same monitor as the stream.
         std::mutex g_DisplayRectMutex;
         RECT g_DisplayRect{0, 0, 0, 0};
+
+        // The SYSTEM input agent owns the virtual HID keyboard. A user-session process
+        // cannot reliably issue the VHCI plugin IOCTL, but SYSTEM can, and the resulting
+        // keyboard is visible to LogonUI on the secure desktop.
+        std::unique_ptr<UsbIpVirtualDevices> g_InputAgentVirtualUsb;
 
         using PfnSendSAS = VOID(WINAPI*)(BOOL AsUser);
 
@@ -1773,6 +1779,10 @@ namespace osmium
             // Dedicated non-COM thread with no windows/hooks so SetThreadDesktop can freely switch
             // between Default and Winlogon (UAC / Lock Screen) desktops.
             HostInputInjector injector(/*allowAgentForwarding=*/false);
+            if (g_InputAgentVirtualUsb)
+            {
+                injector.SetVirtualDevices(g_InputAgentVirtualUsb.get());
+            }
             std::vector<uint8_t> msgBuf(sizeof(AgentInputMsgHeader) + 65536);
 
             while (WaitForSingleObject(stopEvent, 0) == WAIT_TIMEOUT)
@@ -1937,6 +1947,20 @@ namespace osmium
             }
         };
 
+        if (UsbIpVirtualDevices::IsDriverAvailable())
+        {
+            g_InputAgentVirtualUsb = std::make_unique<UsbIpVirtualDevices>();
+            if (g_InputAgentVirtualUsb->SetVirtualKeyboardEnabled(true))
+            {
+                OSM_LOG_INFO("SYSTEM input agent attached virtual HID keyboard");
+            }
+            else
+            {
+                OSM_LOG_WARN("SYSTEM input agent could not attach virtual HID keyboard; falling back to SendInput");
+                g_InputAgentVirtualUsb.reset();
+            }
+        }
+
         OSM_LOG_INFO("Osmium SYSTEM input agent listening on session=%lu", mySid);
 
         std::thread secureDesktopThread(SecureDesktopDxgiThread, mySid, stopEvent);
@@ -1997,6 +2021,8 @@ namespace osmium
         {
             secureDesktopThread.join();
         }
+
+        g_InputAgentVirtualUsb.reset();
 
         if (pPipeSd) LocalFree(pPipeSd);
         CloseHandle(stopEvent);

@@ -747,13 +747,6 @@ namespace
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         ctx->injector.SetVirtualDevices(&ctx->virtualUsb);
         ctx->audio.SetVirtualDevices(&ctx->virtualUsb);
-        // A real USB HID keyboard is the only input path that works inside LogonUI's
-        // secure desktop (SendInput is filtered there). Enable it whenever the USB/IP
-        // driver is available; HostInputInjector falls back to SendInput otherwise.
-        if (UsbIpVirtualDevices::IsDriverAvailable())
-        {
-            ctx->virtualUsb.SetVirtualKeyboardEnabled(true);
-        }
 
         int32_t activeFps = 60;
         int32_t configuredBitrateKbps = 20000;
